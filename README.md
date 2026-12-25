@@ -62,7 +62,7 @@ Stop the services with `docker compose down`. PostgreSQL data stays in the named
 
 ## Development without Docker
 
-The API requires PostgreSQL and the environment variables in `apps/api/.env.example`. The frontend uses `apps/web/.env.example`; Vite proxies `/api` to `API_PROXY_TARGET`. Install dependencies with `npm ci` inside each app directory, then run `npm run dev` in both. For database setup, test database safety, and seed requirements, follow [database setup](docs/database.md). Never point integration suites at a shared or production database.
+The API requires PostgreSQL and the environment variables in `apps/api/.env.example`. The frontend uses `apps/web/.env.example`; Vite proxies `/api` to `API_PROXY_TARGET`. Install dependencies with `npm ci` inside each app directory. From `apps/api`, run `npm run db:generate` before API typechecking or startup; the generated Prisma client is intentionally ignored by Git. Then run `npm run dev` in both apps. For database setup, test database safety, and seed requirements, follow [database setup](docs/database.md). Never point integration suites at a shared or production database.
 
 ## Checks
 
@@ -75,7 +75,7 @@ npm test
 npm run build
 ```
 
-From `apps/api`, run `npm run typecheck`, `npm run format:check`, `npm run db:validate`, `npm run db:generate`, and `npm run test:unit` (no database).
+From `apps/api`, run `npm run db:generate` before `npm run typecheck`, then run `npm run format:check`, `npm run db:validate`, and `npm run test:unit` (no database).
 
 The API database-backed suites are `test:auth`, `test:workflow`, `test:hardening`, `test:admin`, and `test:db`; run them only against an isolated, migrated and seeded `aegiscore_test` database. GitHub Actions provisions a disposable PostgreSQL service for these suites. CI also runs lockfile-based install, typechecks, format checks, Prisma validation/generation, frontend tests/build, and dependency audits.
 
