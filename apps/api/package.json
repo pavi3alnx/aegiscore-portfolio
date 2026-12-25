@@ -1,0 +1,54 @@
+{
+  "name": "@aegiscore/api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "db:validate": "prisma validate",
+    "db:generate": "prisma generate",
+    "db:migrate": "prisma migrate deploy",
+    "db:seed": "prisma db seed",
+    "db:reset-development": "tsx scripts/reset-development.ts",
+    "db:demo-credentials": "tsx scripts/generate-demo-credentials.ts",
+    "db:demo-reset-fixtures": "tsx scripts/reset-demo-fixtures.ts",
+    "demo:verify": "tsx scripts/verify-demo-logins.ts",
+    "typecheck": "tsc --noEmit",
+    "test:db": "tsx --test tests/database.test.ts",
+    "test:admin": "tsx --test tests/admin-requests.test.ts",
+    "dev": "tsx watch src/server.ts",
+    "start": "tsx src/server.ts",
+    "test:auth": "tsx --test tests/auth.test.ts",
+    "test:unit": "tsx --test tests/errors.test.ts tests/database-safety.test.ts",
+    "format:check": "prettier --end-of-line auto --check src/app.ts src/server.ts src/lib/*.ts src/modules/admin/*.ts src/modules/auth/*.ts src/modules/users/*.ts src/middleware/authorize.ts tests/*.test.ts scripts/*.ts prisma/seed.ts src/modules/requests/*.ts",
+    "format": "prettier --end-of-line auto --write src/app.ts src/server.ts src/lib/*.ts src/modules/admin/*.ts src/modules/auth/*.ts src/modules/users/*.ts src/middleware/authorize.ts tests/*.test.ts scripts/*.ts prisma/seed.ts src/modules/requests/*.ts",
+    "test:workflow": "tsx --test tests/workflow.test.ts",
+    "test:hardening": "tsx --test tests/business-rules.test.ts"
+  },
+  "dependencies": {
+    "@prisma/adapter-pg": "^7.10.1",
+    "@prisma/client": "^7.10.1",
+    "bcrypt": "^6.0.0",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.6",
+    "helmet": "^9.0.0",
+    "jsonwebtoken": "^9.0.3",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/bcrypt": "^6.0.0",
+    "@types/express": "^5.0.6",
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "@types/supertest": "^7.2.1",
+    "prettier": "^3.10.3",
+    "prisma": "^7.10.1",
+    "supertest": "^7.3.2",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2"
+  }
+}

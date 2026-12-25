@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.19.0
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - run: npm ci
+        working-directory: apps/web
+      - run: npm run typecheck
+        working-directory: apps/web
+      - run: npm run format:check
+        working-directory: apps/web
+      - run: npm test
+        working-directory: apps/web
+      - run: npm run build
+        working-directory: apps/web
+      - run: npm audit --audit-level=high
+        working-directory: apps/web
+
+  api:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: aegiscore_test
+          POSTGRES_USER: aegiscore
+          POSTGRES_PASSWORD: ci-only-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U aegiscore -d aegiscore_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      NODE_ENV: development
+      DATABASE_URL: postgresql://aegiscore:ci-only-password@localhost:5432/aegiscore_test?schema=public
+      SEED_TARGET_DATABASE: aegiscore_test
+      SEED_PASSWORD: ci-only-fixture-password-longer-than-required
+      JWT_SECRET: ci-only-secret-value-with-at-least-32-bytes
+      JWT_ISSUER: aegiscore-api
+      JWT_AUDIENCE: aegiscore-web
+      WEB_ORIGIN: http://127.0.0.1:5173
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.19.0
+          cache: npm
+          cache-dependency-path: apps/api/package-lock.json
+      - run: npm ci
+        working-directory: apps/api
+      - run: npm run typecheck
+        working-directory: apps/api
+      - run: npm run format:check
+        working-directory: apps/api
+      - run: npm run db:validate
+        working-directory: apps/api
+      - run: npm run db:generate
+        working-directory: apps/api
+      - run: npm run db:migrate
+        working-directory: apps/api
+      - run: npm run db:demo-credentials
+        working-directory: apps/api
+      - run: npm run db:seed
+        working-directory: apps/api
+      - run: npm run test:unit
+        working-directory: apps/api
+      - run: npm run test:auth
+        working-directory: apps/api
+      - run: npm run test:workflow
+        working-directory: apps/api
+      - run: npm run test:hardening
+        working-directory: apps/api
+      - run: npm run test:admin
+        working-directory: apps/api
+      - run: npm run test:db
+        working-directory: apps/api
+      - run: npm audit --audit-level=high
+        working-directory: apps/api

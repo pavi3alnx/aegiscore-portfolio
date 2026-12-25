@@ -1,0 +1,60 @@
+import type { Role, User } from "../types/auth";
+export const routes: {
+  path: string;
+  label: string;
+  roles: Role[];
+  icon:
+    "dashboard" | "requests" | "new" | "inbox" | "audit" | "users" | "profile";
+}[] = [
+  {
+    path: "/dashboard/admin",
+    label: "Admin Dashboard",
+    roles: ["ADMIN"],
+    icon: "dashboard",
+  },
+  {
+    path: "/requests",
+    label: "My Requests",
+    roles: ["REQUESTER"],
+    icon: "requests",
+  },
+  {
+    path: "/requests/new",
+    label: "New Request",
+    roles: ["REQUESTER"],
+    icon: "new",
+  },
+  {
+    path: "/approvals",
+    label: "Approval Inbox",
+    roles: ["APPROVER"],
+    icon: "inbox",
+  },
+  {
+    path: "/admin/audit",
+    label: "Audit Logs",
+    roles: ["ADMIN"],
+    icon: "audit",
+  },
+  {
+    path: "/admin/users",
+    label: "User Management",
+    roles: ["ADMIN"],
+    icon: "users",
+  },
+  {
+    path: "/profile",
+    label: "Profile",
+    roles: ["REQUESTER", "APPROVER", "ADMIN"],
+    icon: "profile",
+  },
+];
+export function homeFor(user: User) {
+  return user.roles.includes("ADMIN")
+    ? "/dashboard/admin"
+    : user.roles.includes("REQUESTER")
+      ? "/requests"
+      : user.roles.includes("APPROVER")
+        ? "/approvals"
+        : "/profile";
+}
