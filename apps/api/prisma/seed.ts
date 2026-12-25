@@ -1,6 +1,7 @@
 import bcrypt from "bcrypt";
 import { readFile } from "node:fs/promises";
 import { prisma } from "../src/lib/prisma.js";
+import { databaseUrlFromEnv } from "../src/lib/database-url.js";
 import { Prisma, RoleName } from "../src/generated/prisma/client.js";
 import {
   demoCredentialsPath,
@@ -32,7 +33,7 @@ const testProfiles = [
 ] as const;
 
 function verifiedDatabaseName() {
-  const rawUrl = process.env.DATABASE_URL;
+  const rawUrl = databaseUrlFromEnv(process.env);
   const confirmedName = process.env.SEED_TARGET_DATABASE;
   if (!rawUrl || !confirmedName)
     throw new Error("DATABASE_URL and SEED_TARGET_DATABASE are required");
