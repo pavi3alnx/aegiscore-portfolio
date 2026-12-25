@@ -2,6 +2,8 @@
 
 The API uses PostgreSQL, Prisma ORM 7.10.1, Node.js `>=22.12.0` (from the API package engine constraint), TypeScript, and the PostgreSQL driver adapter. PostgreSQL 18 was used for local verification; other versions have not been verified here.
 
+`apps/api/package.json` temporarily scopes npm overrides to Prisma CLI dependencies: `@prisma/config` uses `effect@3.22.1`, and `prisma` uses `mysql2@3.25.0`. Prisma 7.10.1 pins earlier versions that have security advisories. Remove these overrides once a compatible Prisma 7 release includes the fixed dependencies and the Prisma packages are upgraded together.
+
 ## Safe local database setup
 
 Use only a local PostgreSQL service. `aegiscore` is the development database, `aegiscore_demo` is the optional demo database, and `aegiscore_test` is reserved for integration tests. From `apps/api`, copy `.env.example` to `.env` and set:
