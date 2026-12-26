@@ -21,6 +21,7 @@
     "dev": "tsx watch src/server.ts",
     "start": "tsx src/server.ts",
     "test:auth": "tsx --test tests/auth.test.ts",
+    "test:internal-session": "tsx --test tests/internal-session-resolver.test.ts",
     "test:unit": "tsx --test tests/errors.test.ts tests/database-safety.test.ts",
     "format:check": "prettier --end-of-line auto --check src/app.ts src/server.ts src/lib/*.ts src/modules/admin/*.ts src/modules/auth/*.ts src/modules/users/*.ts src/middleware/authorize.ts tests/*.test.ts scripts/*.ts prisma/seed.ts src/modules/requests/*.ts",
     "format": "prettier --end-of-line auto --write src/app.ts src/server.ts src/lib/*.ts src/modules/admin/*.ts src/modules/auth/*.ts src/modules/users/*.ts src/middleware/authorize.ts tests/*.test.ts scripts/*.ts prisma/seed.ts src/modules/requests/*.ts",

@@ -83,6 +83,8 @@ jobs:
         working-directory: apps/api
       - run: npm run test:auth
         working-directory: apps/api
+      - run: npm run test:internal-session
+        working-directory: apps/api
       - run: npm run test:workflow
         working-directory: apps/api
       - run: npm run test:hardening
