@@ -1,4 +1,10 @@
 node_modules
 .env
+.env.*
 coverage
 src/generated
+.compose-data
+.demo-credentials.txt
+*.pem
+*.key
+*.crt

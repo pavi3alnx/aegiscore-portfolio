@@ -70,13 +70,73 @@ services:
       WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:8080}
       TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-1}
       PORT: "3000"
+      AI_RESOLVER_SERVICE_ID: ai-service
+      AI_RESOLVER_CURRENT_KEY_ID: ${AI_RESOLVER_CURRENT_KEY_ID:-local-dev-current}
+      AI_RESOLVER_CURRENT_CREDENTIAL_FILE: /run/secrets/aegiscore_ai_resolver_current
+      AI_RESOLVER_INTERNAL_BIND_HOST: 172.30.240.2
+      AI_RESOLVER_INTERNAL_PORT: "3443"
+      AI_RESOLVER_INTERNAL_TLS_KEY_FILE: /run/secrets/aegiscore_internal_tls_key
+      AI_RESOLVER_INTERNAL_TLS_CERT_FILE: /run/secrets/aegiscore_internal_tls_cert
     expose:
       - "3000"
+      - "3443"
+    networks:
+      default: {}
+      ai-resolver:
+        ipv4_address: 172.30.240.2
+        aliases:
+          - aegiscore-api-internal
+    secrets:
+      - aegiscore_ai_resolver_current
+      - aegiscore_internal_tls_key
+      - aegiscore_internal_tls_cert
     depends_on:
       migrate:
         condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 4s
+      retries: 12
+      start_period: 10s
+
+  ai-service:
+    build:
+      context: apps/ai-service
+    environment:
+      AI_PROVIDER: stub
+      AI_EXPRESS_RESOLVER_ORIGIN: https://aegiscore-api-internal:3443
+      AI_EXPRESS_RESOLVER_CA_FILE: /run/secrets/aegiscore_internal_ca_bundle
+      AI_EXPRESS_RESOLVER_SERVICE_ID: ai-service
+      AI_EXPRESS_RESOLVER_KEY_ID: ${AI_RESOLVER_CURRENT_KEY_ID:-local-dev-current}
+      AI_EXPRESS_RESOLVER_CREDENTIAL_FILE: /run/secrets/aegiscore_ai_resolver_current
+      AI_EXPRESS_RESOLVER_WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:8080}
+      AI_EXPRESS_RESOLVER_TIMEOUT_SECONDS: "2.0"
+    expose:
+      - "8000"
+    networks:
+      - ai-resolver
+    secrets:
+      - aegiscore_ai_resolver_current
+      - aegiscore_internal_ca_bundle
+    depends_on:
+      api:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 128
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=2)"
       interval: 10s
       timeout: 4s
       retries: 12
@@ -93,3 +153,21 @@ services:
 
 volumes:
   aegiscore-postgres:
+
+networks:
+  default: {}
+  ai-resolver:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.240.0/24
+
+secrets:
+  aegiscore_ai_resolver_current:
+    file: ./apps/api/.compose-data/ai-security/resolver-current
+  aegiscore_internal_ca_bundle:
+    file: ./apps/api/.compose-data/ai-security/local-ca.pem
+  aegiscore_internal_tls_key:
+    file: ./apps/api/.compose-data/ai-security/express-internal.key
+  aegiscore_internal_tls_cert:
+    file: ./apps/api/.compose-data/ai-security/express-internal.pem

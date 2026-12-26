@@ -43,7 +43,8 @@ openssl x509 -req -sha256 -days 90 `
   -extfile (Join-Path $securityDir 'express-internal.ext') `
   -out (Join-Path $securityDir 'express-internal.pem')
 $account = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-icacls $securityDir /inheritance:r /grant:r "${account}:(OI)(CI)F" /T
+icacls $securityDir /inheritance:r /grant:r "${account}:(OI)(CI)F"
+icacls (Join-Path $securityDir '*') /inheritance:e /T /C
 ```
 
 The DNS Subject Alternative Name must be exactly
@@ -71,7 +72,7 @@ function New-AegisResolverCredentialFile([string] $Path) {
   }
   finally {
     $value = $null
-    [Array]::Clear($bytes)
+    [Array]::Clear($bytes, 0, $bytes.Length)
     $generator.Dispose()
   }
 }
@@ -79,9 +80,10 @@ New-AegisResolverCredentialFile (Join-Path $securityDir 'resolver-current')
 New-AegisResolverCredentialFile (Join-Path $securityDir 'resolver-next')
 ```
 
-Mount the current and next credential files read-only into Express. Mount only
-the credential selected by the configured key ID into the AI service. Key IDs
-are non-secret labels; credential contents must never be put in environment
+In steady state, mount the current credential read-only into Express and the AI
+service. During rotation, also mount the next credential read-only into Express
+and mount that selected next credential into the AI service. Key IDs are
+non-secret labels; credential contents must never be put in environment
 variables. The API accepts current and next credentials only during the bounded
 overlap, which must end within ten minutes.
 
@@ -102,6 +104,30 @@ the replacement leaf, then remove the old CA after the new leaf is active.
 Exercise expired, not-yet-valid, wrong-host, and untrusted certificates in the
 transport tests. A failed certificate check must fail closed; there is no HTTP
 fallback.
+
+## Compose wiring
+
+The Phase 1 Compose configuration reads the steady-state files created above
+from `apps/api/.compose-data/ai-security/`. It mounts the API private key and
+leaf certificate only into Express, the CA certificate only into FastAPI, and
+the current resolver credential into both. The key ID comes from
+`AI_RESOLVER_CURRENT_KEY_ID` in the root `.env`; it is a label, not a secret.
+The API binds its resolver listener to its fixed private network address. Only
+Express and FastAPI join that internal network; Nginx stays on the existing
+application network and has no resolver route.
+
+After local trust files and the existing root `.env` are in place, validate
+Compose without printing the resolved environment, then build and start only
+the API and AI services:
+
+```powershell
+docker compose config --quiet
+docker compose build api ai-service
+docker compose up -d api ai-service
+```
+
+Do not use `docker compose down -v`. The existing `aegiscore-postgres` named
+volume is unrelated to the resolver and must remain in place.
 
 The API's dedicated HTTPS resolver listener remains disabled unless all four
 `AI_RESOLVER_INTERNAL_*` listener settings are supplied. The public Express API
