@@ -1,0 +1,1 @@
+"""AegisCore AI service foundation."""
