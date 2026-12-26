@@ -8,6 +8,9 @@ dependencies = [
   "httpx>=0.28,<1",
   "pydantic>=2.11,<3",
   "pydantic-settings>=2.9,<3",
+  "SQLAlchemy>=2.0.40,<3",
+  "alembic>=1.16,<2",
+  "psycopg[binary]>=3.2,<4",
   "uvicorn>=0.34,<1",
 ]
 
@@ -27,7 +30,8 @@ required-version = "==0.14.0"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 pythonpath = ["."]
-testpaths = ["tests"]
+testpaths = ["tests/unit"]
+markers = ["integration: requires the disposable aegiscore_ai_test database"]
 
 [tool.ruff]
 line-length = 88
