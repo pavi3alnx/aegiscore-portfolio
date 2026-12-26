@@ -83,6 +83,10 @@ jobs:
         working-directory: apps/api
       - run: npm run test:auth
         working-directory: apps/api
+      - run: npm run test:internal-session
+        working-directory: apps/api
+      - run: npm run test:internal-transport
+        working-directory: apps/api
       - run: npm run test:workflow
         working-directory: apps/api
       - run: npm run test:hardening
@@ -93,3 +97,58 @@ jobs:
         working-directory: apps/api
       - run: npm audit --audit-level=high
         working-directory: apps/api
+
+  ai-service:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: aegiscore_ai_test
+          POSTGRES_USER: aegiscore_ai
+          POSTGRES_PASSWORD: ai-ci-only-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U aegiscore_ai -d aegiscore_ai_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      AI_PROVIDER: stub
+      AI_TEST_DATABASE_URL: postgresql://aegiscore_ai:ai-ci-only-password@localhost:5432/aegiscore_ai_test
+      AI_MIGRATION_DATABASE_URL: postgresql://aegiscore_ai:ai-ci-only-password@localhost:5432/aegiscore_ai_test
+      AI_MIGRATION_EXPECTED_DATABASE: aegiscore_ai_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v7
+        with:
+          python-version-file: apps/ai-service/.python-version
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: 0.14.0
+          enable-cache: true
+          cache-dependency-glob: apps/ai-service/uv.lock
+      - run: uv sync --locked --all-groups
+        working-directory: apps/ai-service
+      - run: uv run ruff check .
+        working-directory: apps/ai-service
+      - run: uv run ruff format --check .
+        working-directory: apps/ai-service
+      - run: uv run mypy
+        working-directory: apps/ai-service
+      - run: uv run pytest tests/unit
+        working-directory: apps/ai-service
+      - run: uv run pytest -m integration tests/integration
+        working-directory: apps/ai-service
+      - name: Build AI service image
+        run: docker build --tag aegiscore-ai-service:ci apps/ai-service
+      - name: Audit locked Python dependencies
+        run: uv audit
+        working-directory: apps/ai-service
+      - name: Scan repository for secrets
+        run: >-
+          docker run --rm
+          --volume "${{ github.workspace }}:/repo:ro"
+          ghcr.io/gitleaks/gitleaks:v8.30.1
+          dir --redact --exit-code 1 /repo

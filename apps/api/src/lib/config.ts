@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+
 export interface AuthConfig {
   secret: string;
   issuer: string;
@@ -6,6 +8,91 @@ export interface AuthConfig {
   webOrigin: string;
   trustProxyHops: number;
 }
+
+export interface ResolverCredential {
+  keyId: string;
+  credential: string;
+  validUntil?: Date;
+}
+
+export interface SessionResolverConfig {
+  serviceId: "ai-service";
+  current: ResolverCredential;
+  next?: ResolverCredential;
+}
+
+function readCredentialFile(path: string, label: string): string {
+  let credential: string;
+  try {
+    credential = readFileSync(path, "utf8").replace(/[\r\n]+$/, "");
+  } catch {
+    throw new Error(`${label} credential file is unavailable`);
+  }
+  if (!/^[A-Za-z0-9_-]{43,256}$/.test(credential))
+    throw new Error(`${label} credential file is invalid`);
+  return credential;
+}
+
+function parseKeyId(value: string | undefined, label: string): string {
+  const keyId = value?.trim();
+  if (!keyId || !/^[A-Za-z0-9._-]{1,64}$/.test(keyId))
+    throw new Error(`${label} key ID is invalid`);
+  return keyId;
+}
+
+export function readSessionResolverConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  now = Date.now(),
+): SessionResolverConfig {
+  if (env.AI_RESOLVER_SERVICE_ID !== "ai-service")
+    throw new Error("AI_RESOLVER_SERVICE_ID must be ai-service");
+  const currentKeyId = parseKeyId(
+    env.AI_RESOLVER_CURRENT_KEY_ID,
+    "Current resolver",
+  );
+  const currentPath = env.AI_RESOLVER_CURRENT_CREDENTIAL_FILE?.trim();
+  if (!currentPath)
+    throw new Error("Current resolver credential file is required");
+  const current: ResolverCredential = {
+    keyId: currentKeyId,
+    credential: readCredentialFile(currentPath, "Current resolver"),
+  };
+
+  const nextKeyId = env.AI_RESOLVER_NEXT_KEY_ID?.trim();
+  const nextPath = env.AI_RESOLVER_NEXT_CREDENTIAL_FILE?.trim();
+  const nextValidUntilText = env.AI_RESOLVER_NEXT_VALID_UNTIL?.trim();
+  const hasNext = Boolean(nextKeyId || nextPath || nextValidUntilText);
+  if (!hasNext) return { serviceId: "ai-service", current };
+  if (!nextKeyId || !nextPath || !nextValidUntilText)
+    throw new Error(
+      "Next resolver credential settings must be configured together",
+    );
+  const parsedValidUntil = Date.parse(nextValidUntilText);
+  if (
+    !Number.isFinite(parsedValidUntil) ||
+    parsedValidUntil <= now ||
+    parsedValidUntil > now + 10 * 60 * 1000
+  )
+    throw new Error(
+      "Next resolver credential overlap must end within ten minutes",
+    );
+  const keyId = parseKeyId(nextKeyId, "Next resolver");
+  if (keyId === current.keyId)
+    throw new Error("Current and next resolver key IDs must differ");
+  const nextCredential = readCredentialFile(nextPath, "Next resolver");
+  if (nextCredential === current.credential)
+    throw new Error("Current and next resolver credentials must differ");
+  return {
+    serviceId: "ai-service",
+    current,
+    next: {
+      keyId,
+      credential: nextCredential,
+      validUntil: new Date(parsedValidUntil),
+    },
+  };
+}
+
 export function readAuthConfig(
   env: NodeJS.ProcessEnv = process.env,
 ): AuthConfig {
