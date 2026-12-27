@@ -65,6 +65,11 @@ export function NewRequestPage() {
       <PageHeading
         title="New Request"
         description="Submit an expense or access request for accountable approval."
+        action={
+          <Link className="btn" to="/requests/assistant">
+            Prepare with assistant
+          </Link>
+        }
       />
       <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,2fr)_minmax(260px,1fr)]">
         <Card className="p-6">

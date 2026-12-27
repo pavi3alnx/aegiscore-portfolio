@@ -9,6 +9,7 @@ import {
   ScrollText,
   Users,
   UserRound,
+  Sparkles,
   PanelLeftClose,
   Menu,
   LogOut,
@@ -21,6 +22,7 @@ const icons = {
   dashboard: LayoutDashboard,
   requests: Files,
   new: PlusCircle,
+  assistant: Sparkles,
   inbox: Inbox,
   audit: ScrollText,
   users: Users,
@@ -43,7 +45,11 @@ export function AppShell() {
   const [busy, setBusy] = useState(false);
   const location = useLocation();
   const title =
-    routes.find((r) => r.path === location.pathname)?.label || "Workspace";
+    routes.find(
+      (r) =>
+        r.path === location.pathname ||
+        location.pathname.startsWith(`${r.path}/`),
+    )?.label || "Workspace";
   useEffect(() => {
     setOpen(false);
     document.title = `${title} | AegisCore`;

@@ -4,7 +4,14 @@ export const routes: {
   label: string;
   roles: Role[];
   icon:
-    "dashboard" | "requests" | "new" | "inbox" | "audit" | "users" | "profile";
+    | "dashboard"
+    | "requests"
+    | "new"
+    | "assistant"
+    | "inbox"
+    | "audit"
+    | "users"
+    | "profile";
 }[] = [
   {
     path: "/dashboard/admin",
@@ -23,6 +30,12 @@ export const routes: {
     label: "New Request",
     roles: ["REQUESTER"],
     icon: "new",
+  },
+  {
+    path: "/requests/assistant",
+    label: "Request Assistant",
+    roles: ["REQUESTER"],
+    icon: "assistant",
   },
   {
     path: "/approvals",

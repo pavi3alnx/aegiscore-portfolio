@@ -30,11 +30,12 @@ export async function api<T>(
     signal?: AbortSignal;
     authenticated?: boolean;
     headers?: Record<string, string>;
+    baseUrl?: string;
   } = {},
 ): Promise<T> {
   let response: Response;
   try {
-    response = await fetch(`${base}${path}`, {
+    response = await fetch(`${options.baseUrl || base}${path}`, {
       method: options.method || "GET",
       headers: {
         Accept: "application/json",
