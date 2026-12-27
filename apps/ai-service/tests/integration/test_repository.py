@@ -170,6 +170,37 @@ def test_run_replay_lease_recovery_and_fencing(
     assert repository.complete_run(owner_id, first.id, fence_two, "SUCCEEDED")
 
 
+def test_run_claim_serializes_one_active_run_per_conversation(
+    ai_runtime_connection: psycopg.Connection[Any],
+) -> None:
+    repository = ConversationRepository(ai_runtime_connection)
+    owner_id = uuid4()
+    conversation, _ = repository.create_conversation(
+        owner_id, idle_ttl_seconds=1800, absolute_ttl_seconds=86400
+    )
+    first_message = repository.append_message(
+        owner_id,
+        conversation.id,
+        client_message_id=uuid4(),
+        role=MessageRole.USER,
+        content="first synthetic message",
+    )
+    second_message = repository.append_message(
+        owner_id,
+        conversation.id,
+        client_message_id=uuid4(),
+        role=MessageRole.USER,
+        content="second synthetic message",
+    )
+    first_run = repository.create_or_get_run(owner_id, first_message.id)
+    second_run = repository.create_or_get_run(owner_id, second_message.id)
+    first_fence = repository.claim_run(owner_id, first_run.id, 30, 2)
+    assert first_fence is not None
+    assert repository.claim_run(owner_id, second_run.id, 30, 2) is None
+    assert repository.complete_run(owner_id, first_run.id, first_fence, "SUCCEEDED")
+    assert repository.claim_run(owner_id, second_run.id, 30, 2) is not None
+
+
 def test_draft_versions_are_immutable_and_ready_requires_valid_fields(
     ai_runtime_connection: psycopg.Connection[Any],
 ) -> None:

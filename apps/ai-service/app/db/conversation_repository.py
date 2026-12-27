@@ -104,6 +104,19 @@ class SubmissionAttemptRecord:
     status: str
 
 
+@dataclass(frozen=True)
+class ClientReplayRecord:
+    status: str
+    response: Mapping[str, object] | None
+
+
+@dataclass(frozen=True)
+class ConversationSnapshot:
+    conversation: ConversationRecord
+    current_draft: DraftVersionRecord
+    messages: tuple[MessageRecord, ...]
+
+
 def _conversation(row: tuple[Any, ...]) -> ConversationRecord:
     return ConversationRecord(
         id=row[0],
@@ -226,6 +239,451 @@ class ConversationRepository:
             raise NotOwned("conversation not found")
         return _conversation(row)
 
+    def create_or_get_conversation(
+        self,
+        owner_id: UUID,
+        client_request_id: UUID,
+        *,
+        idle_ttl_seconds: int,
+        absolute_ttl_seconds: int,
+        active_limit: int,
+    ) -> tuple[ConversationSnapshot, UUID, bool]:
+        """Atomically create or replay one owned conversation request."""
+
+        fingerprint = hashlib.sha256(b"create-conversation-v1").digest()
+        with self._connection.transaction():
+            with self._connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    (f"{owner_id}:create-conversation:{client_request_id}",),
+                )
+                cursor.execute(
+                    """
+                    SELECT request_fingerprint, status, response
+                    FROM ai.client_request_replay
+                    WHERE owner_id = %s AND operation = 'create_conversation'
+                        AND client_request_id = %s
+                    FOR UPDATE
+                    """,
+                    (owner_id, client_request_id),
+                )
+                replay = cursor.fetchone()
+                if replay is not None:
+                    if bytes(replay[0]) != fingerprint:
+                        raise ReplayConflict("client request ID was reused")
+                    if replay[1] != "COMPLETED" or not isinstance(replay[2], dict):
+                        raise InvalidTransition("conversation creation is in progress")
+                    conversation_id = UUID(str(replay[2]["conversationId"]))
+                    draft_id = UUID(str(replay[2]["draftVersionId"]))
+                    return (
+                        self.get_owned_snapshot(owner_id, conversation_id),
+                        draft_id,
+                        True,
+                    )
+            conversation, draft = self.create_conversation(
+                owner_id,
+                idle_ttl_seconds=idle_ttl_seconds,
+                absolute_ttl_seconds=absolute_ttl_seconds,
+                active_limit=active_limit,
+            )
+            with self._connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO ai.client_request_replay
+                        (id, owner_id, operation, client_request_id,
+                         request_fingerprint, status, response, created_at, expires_at)
+                    VALUES (%s, %s, 'create_conversation', %s, %s, 'COMPLETED',
+                        %s::jsonb, now(), now() + interval '1 day')
+                    """,
+                    (
+                        uuid4(),
+                        owner_id,
+                        client_request_id,
+                        fingerprint,
+                        json.dumps(
+                            {
+                                "conversationId": str(conversation.id),
+                                "draftVersionId": str(draft.id),
+                            }
+                        ),
+                    ),
+                )
+            return self.get_owned_snapshot(owner_id, conversation.id), draft.id, False
+
+    def get_owned_snapshot(
+        self, owner_id: UUID, conversation_id: UUID
+    ) -> ConversationSnapshot:
+        """Read owner-scoped conversation, latest immutable draft, and messages."""
+
+        conversation = self.get_owned_conversation(owner_id, conversation_id)
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT id, conversation_id, version, status, fields
+                FROM ai.draft_version
+                WHERE conversation_id = %s ORDER BY version DESC LIMIT 1
+                """,
+                (conversation_id,),
+            )
+            draft_row = cursor.fetchone()
+            if draft_row is None:
+                raise RepositoryError("conversation has no draft")
+            cursor.execute(
+                """
+                SELECT id, conversation_id, sequence, client_message_id,
+                    role, content, created_at
+                FROM ai.message WHERE conversation_id = %s ORDER BY sequence
+                """,
+                (conversation_id,),
+            )
+            message_rows = cursor.fetchall()
+        draft = DraftVersionRecord(
+            id=draft_row[0],
+            conversation_id=draft_row[1],
+            version=draft_row[2],
+            status=DraftStatus(draft_row[3]),
+            fields=draft_row[4],
+        )
+        messages = tuple(
+            MessageRecord(
+                id=row[0],
+                conversation_id=row[1],
+                sequence=row[2],
+                client_message_id=row[3],
+                role=MessageRole(row[4]),
+                content=row[5],
+                created_at=row[6],
+                replayed=False,
+            )
+            for row in message_rows
+        )
+        return ConversationSnapshot(conversation, draft, messages)
+
+    def get_owned_draft(
+        self, owner_id: UUID, conversation_id: UUID, draft_version_id: UUID
+    ) -> DraftVersionRecord:
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT d.id, d.conversation_id, d.version, d.status, d.fields
+                FROM ai.draft_version d JOIN ai.conversation c
+                    ON c.id = d.conversation_id
+                WHERE c.owner_id = %s AND c.id = %s AND d.id = %s
+                """,
+                (owner_id, conversation_id, draft_version_id),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            raise NotOwned("draft not found")
+        return DraftVersionRecord(
+            id=row[0],
+            conversation_id=row[1],
+            version=row[2],
+            status=DraftStatus(row[3]),
+            fields=row[4],
+        )
+
+    def get_submission_attempt(
+        self, owner_id: UUID, draft_version_id: UUID
+    ) -> SubmissionAttemptRecord | None:
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT a.id, a.draft_version_id, a.express_idempotency_key,
+                    a.exact_payload, a.payload_sha256, a.status
+                FROM ai.submission_attempt a
+                JOIN ai.draft_version d ON d.id = a.draft_version_id
+                JOIN ai.conversation c ON c.id = d.conversation_id
+                WHERE a.draft_version_id = %s AND c.owner_id = %s
+                """,
+                (draft_version_id, owner_id),
+            )
+            row = cursor.fetchone()
+        return self._attempt(row) if row is not None else None
+
+    def get_submission_response(
+        self, owner_id: UUID, draft_version_id: UUID
+    ) -> Mapping[str, object] | None:
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                """SELECT a.express_response FROM ai.submission_attempt a
+                JOIN ai.draft_version d ON d.id = a.draft_version_id
+                JOIN ai.conversation c ON c.id = d.conversation_id
+                WHERE a.draft_version_id = %s AND c.owner_id = %s""",
+                (draft_version_id, owner_id),
+            )
+            row = cursor.fetchone()
+        value = row[0] if row is not None else None
+        return value if isinstance(value, dict) else None
+
+    def begin_client_replay(
+        self,
+        owner_id: UUID,
+        operation: str,
+        client_request_id: UUID,
+        fingerprint: bytes,
+        *,
+        lease_seconds: int = 60,
+    ) -> tuple[ClientReplayRecord, bool]:
+        """Reserve or replay a client operation; stale in-progress work can recover."""
+
+        if not operation or len(operation) > 80 or len(fingerprint) != 32:
+            raise ValueError("client replay identity is invalid")
+        with self._connection.transaction():
+            with self._connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    (f"{owner_id}:{operation}:{client_request_id}",),
+                )
+                cursor.execute(
+                    """
+                    SELECT request_fingerprint, status, response, expires_at
+                    FROM ai.client_request_replay
+                    WHERE owner_id = %s AND operation = %s AND client_request_id = %s
+                    FOR UPDATE
+                    """,
+                    (owner_id, operation, client_request_id),
+                )
+                row = cursor.fetchone()
+                if row is not None:
+                    if bytes(row[0]) != fingerprint:
+                        raise ReplayConflict("client request ID was reused")
+                    if row[1] == "COMPLETED":
+                        return ClientReplayRecord("COMPLETED", row[2]), False
+                    cursor.execute(
+                        """UPDATE ai.client_request_replay SET expires_at =
+                            now() + (%s * interval '1 second')
+                            WHERE owner_id = %s AND operation = %s
+                                AND client_request_id = %s AND expires_at <= now()""",
+                        (lease_seconds, owner_id, operation, client_request_id),
+                    )
+                    return ClientReplayRecord("IN_PROGRESS", None), cursor.rowcount == 1
+                cursor.execute(
+                    """
+                    INSERT INTO ai.client_request_replay
+                        (id, owner_id, operation, client_request_id,
+                         request_fingerprint, status, response, created_at, expires_at)
+                    VALUES (%s, %s, %s, %s, %s, 'IN_PROGRESS', NULL, now(),
+                        now() + (%s * interval '1 second'))
+                    """,
+                    (
+                        uuid4(),
+                        owner_id,
+                        operation,
+                        client_request_id,
+                        fingerprint,
+                        lease_seconds,
+                    ),
+                )
+                return ClientReplayRecord("IN_PROGRESS", None), True
+
+    def finish_client_replay(
+        self,
+        owner_id: UUID,
+        operation: str,
+        client_request_id: UUID,
+        fingerprint: bytes,
+        response: Mapping[str, object],
+    ) -> None:
+        response_json = json.dumps(
+            response, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        )
+        with self._connection.transaction():
+            with self._connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    UPDATE ai.client_request_replay SET status = 'COMPLETED',
+                        response = %s::jsonb, expires_at = now() + interval '1 day'
+                    WHERE owner_id = %s AND operation = %s AND client_request_id = %s
+                        AND request_fingerprint = %s AND status = 'IN_PROGRESS'
+                    """,
+                    (
+                        response_json,
+                        owner_id,
+                        operation,
+                        client_request_id,
+                        fingerprint,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    raise InvalidTransition("client replay lease is no longer current")
+
+    def get_owned_run(self, owner_id: UUID, run_id: UUID) -> RunRecord:
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT r.id, r.conversation_id, r.message_id, r.status,
+                    r.fencing_token
+                FROM ai.ai_run r JOIN ai.conversation c
+                    ON c.id = r.conversation_id
+                WHERE r.id = %s AND c.owner_id = %s
+                """,
+                (run_id, owner_id),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            raise NotOwned("run not found")
+        return self._run(row)
+
+    def get_run_messages(
+        self, owner_id: UUID, run_id: UUID
+    ) -> tuple[MessageRecord, ...]:
+        run = self.get_owned_run(owner_id, run_id)
+        with self._connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT id, conversation_id, sequence, client_message_id,
+                    role, content, created_at
+                FROM ai.message WHERE conversation_id = %s AND run_id = %s
+                ORDER BY sequence
+                """,
+                (run.conversation_id, run_id),
+            )
+            rows = cursor.fetchall()
+        return tuple(
+            MessageRecord(
+                id=row[0],
+                conversation_id=row[1],
+                sequence=row[2],
+                client_message_id=row[3],
+                role=MessageRole(row[4]),
+                content=row[5],
+                created_at=row[6],
+                replayed=False,
+            )
+            for row in rows
+        )
+
+    def complete_extraction(
+        self,
+        owner_id: UUID,
+        run_id: UUID,
+        fencing_token: int,
+        fields: DraftFields,
+        assistant_text: str,
+        *,
+        ready: bool,
+    ) -> tuple[DraftVersionRecord, MessageRecord]:
+        """Persist one extraction result, assistant message, and run completion."""
+
+        fields_json = json.dumps(
+            fields.model_dump(mode="json"),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        with self._connection.transaction():
+            with self._connection.cursor() as cursor:
+                cursor.execute(
+                    """
+                    SELECT c.id, c.status, r.message_id, r.status, r.fencing_token
+                    FROM ai.ai_run r JOIN ai.conversation c
+                        ON c.id = r.conversation_id
+                    WHERE r.id = %s AND c.owner_id = %s
+                    FOR UPDATE OF c, r
+                    """,
+                    (run_id, owner_id),
+                )
+                run = cursor.fetchone()
+                if run is None:
+                    raise NotOwned("run not found")
+                (
+                    conversation_id,
+                    conversation_status,
+                    source_message_id,
+                    status,
+                    fence,
+                ) = run
+                if (
+                    conversation_status != ConversationStatus.ACTIVE.value
+                    or status != "RUNNING"
+                    or fence != fencing_token
+                ):
+                    raise InvalidTransition("run lease is no longer current")
+                cursor.execute(
+                    """
+                    SELECT id, conversation_id, version, status, fields
+                    FROM ai.draft_version WHERE conversation_id = %s
+                    ORDER BY version DESC LIMIT 1 FOR UPDATE
+                    """,
+                    (conversation_id,),
+                )
+                parent = _required_row(cursor)
+                draft_id = uuid4()
+                cursor.execute(
+                    """
+                    INSERT INTO ai.draft_version
+                        (id, conversation_id, version, parent_id, status,
+                         fields, created_by)
+                    VALUES (%s, %s, %s, %s, 'COLLECTING', %s::jsonb, 'system')
+                    RETURNING id, conversation_id, version, status, fields
+                    """,
+                    (draft_id, conversation_id, parent[2] + 1, parent[0], fields_json),
+                )
+                draft_row = _required_row(cursor)
+                if ready:
+                    cursor.execute(
+                        "UPDATE ai.draft_version SET status = 'READY' WHERE id = %s",
+                        (draft_id,),
+                    )
+                    draft_status = DraftStatus.READY
+                else:
+                    draft_status = DraftStatus.COLLECTING
+                cursor.execute(
+                    "SELECT COALESCE(MAX(sequence), 0) + 1 FROM ai.message "
+                    "WHERE conversation_id = %s",
+                    (conversation_id,),
+                )
+                sequence = _required_row(cursor)[0]
+                message_id = uuid4()
+                cursor.execute(
+                    """
+                    INSERT INTO ai.message
+                        (id, conversation_id, sequence, client_message_id,
+                         role, content, run_id, created_at)
+                    VALUES (%s, %s, %s, %s, 'assistant', %s, %s, now())
+                    RETURNING id, conversation_id, sequence, client_message_id,
+                        role, content, created_at
+                    """,
+                    (
+                        message_id,
+                        conversation_id,
+                        sequence,
+                        run_id,
+                        assistant_text,
+                        run_id,
+                    ),
+                )
+                message_row = _required_row(cursor)
+                cursor.execute(
+                    """
+                    UPDATE ai.ai_run SET status = 'SUCCEEDED', completed_at = now(),
+                        lease_expires_at = NULL, updated_at = now()
+                    WHERE id = %s AND status = 'RUNNING' AND fencing_token = %s
+                    """,
+                    (run_id, fencing_token),
+                )
+                if cursor.rowcount != 1:
+                    raise InvalidTransition("run lease is no longer current")
+        draft = DraftVersionRecord(
+            id=draft_row[0],
+            conversation_id=draft_row[1],
+            version=draft_row[2],
+            status=draft_status,
+            fields=draft_row[4],
+        )
+        assistant = MessageRecord(
+            id=message_row[0],
+            conversation_id=message_row[1],
+            sequence=message_row[2],
+            client_message_id=message_row[3],
+            role=MessageRole(message_row[4]),
+            content=message_row[5],
+            created_at=message_row[6],
+            replayed=False,
+        )
+        return draft, assistant
+
     def append_message(
         self,
         owner_id: UUID,
@@ -237,6 +695,10 @@ class ConversationRepository:
         now: datetime | None = None,
         run_id: UUID | None = None,
         idle_ttl_seconds: int = 1800,
+        max_messages: int = 80,
+        max_user_turns: int = 40,
+        user_hourly_limit: int = 30,
+        expected_draft_version: int | None = None,
     ) -> MessageRecord:
         """Append or replay a message while serializing sequence allocation."""
 
@@ -248,6 +710,11 @@ class ConversationRepository:
             raise ValueError("message role and run identity do not match")
         activity_time = now or datetime.now(UTC)
         with self._connection.transaction():
+            with self._connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    (f"{owner_id}:message-rate",),
+                )
             conversation = self._lock_owned_conversation(owner_id, conversation_id)
             existing = self._get_message_by_client_id(
                 conversation_id, client_message_id
@@ -269,6 +736,37 @@ class ConversationRepository:
             if self._has_unresolved_attempt(conversation_id):
                 raise InvalidTransition("conversation has an unresolved submission")
             with self._connection.cursor() as cursor:
+                if expected_draft_version is not None:
+                    cursor.execute(
+                        "SELECT version FROM ai.draft_version "
+                        "WHERE conversation_id = %s "
+                        "ORDER BY version DESC LIMIT 1",
+                        (conversation_id,),
+                    )
+                    if _required_row(cursor)[0] != expected_draft_version:
+                        raise InvalidTransition("draft version changed")
+                cursor.execute(
+                    "SELECT count(*) FROM ai.message WHERE conversation_id = %s",
+                    (conversation_id,),
+                )
+                if _required_row(cursor)[0] >= max_messages:
+                    raise InvalidTransition("conversation message limit reached")
+                cursor.execute(
+                    """SELECT count(*) FROM ai.message
+                    WHERE conversation_id = %s AND role = 'user'""",
+                    (conversation_id,),
+                )
+                if _required_row(cursor)[0] >= max_user_turns:
+                    raise InvalidTransition("conversation turn limit reached")
+                cursor.execute(
+                    """SELECT count(*) FROM ai.message m
+                    JOIN ai.conversation c ON c.id = m.conversation_id
+                    WHERE c.owner_id = %s AND m.role = 'user'
+                        AND m.created_at >= %s - interval '1 hour'""",
+                    (owner_id, activity_time),
+                )
+                if _required_row(cursor)[0] >= user_hourly_limit:
+                    raise ActiveConversationLimit("user message rate limit reached")
                 cursor.execute(
                     "SELECT COALESCE(MAX(sequence), 0) + 1 FROM ai.message "
                     "WHERE conversation_id = %s",
@@ -336,6 +834,7 @@ class ConversationRepository:
         created_by: Literal["system", "user"],
         now: datetime | None = None,
         idle_ttl_seconds: int = 1800,
+        expected_parent_version: int | None = None,
     ) -> DraftVersionRecord:
         """Append a new COLLECTING version; never updates prior field content."""
 
@@ -364,6 +863,11 @@ class ConversationRepository:
                 if parent is None:
                     raise RepositoryError("conversation has no initial draft")
                 parent_id, parent_version, parent_status = parent
+                if (
+                    expected_parent_version is not None
+                    and parent_version != expected_parent_version
+                ):
+                    raise InvalidTransition("draft version changed")
                 if parent_status in ("SUBMITTING", "SUBMISSION_UNKNOWN", "SUBMITTED"):
                     raise InvalidTransition(
                         "draft cannot be edited in its current state"
@@ -710,7 +1214,13 @@ class ConversationRepository:
                 )
                 return self._run(_required_row(cursor))
 
-    def claim_run(self, owner_id: UUID, run_id: UUID, lease_seconds: int) -> int | None:
+    def claim_run(
+        self,
+        owner_id: UUID,
+        run_id: UUID,
+        lease_seconds: int,
+        concurrent_limit: int = 2,
+    ) -> int | None:
         """Claim or recover one run with a monotonically increasing fence."""
 
         if not 1 <= lease_seconds <= 300:
@@ -719,7 +1229,8 @@ class ConversationRepository:
             with self._connection.cursor() as cursor:
                 cursor.execute(
                     """
-                    SELECT r.status, r.fencing_token, r.lease_expires_at, c.status
+                    SELECT r.status, r.fencing_token, r.lease_expires_at,
+                        c.status, r.conversation_id
                     FROM ai.ai_run r JOIN ai.conversation c ON c.id = r.conversation_id
                     WHERE r.id = %s AND c.owner_id = %s
                     FOR UPDATE OF c, r
@@ -729,7 +1240,7 @@ class ConversationRepository:
                 row = cursor.fetchone()
                 if row is None:
                     raise NotOwned("run not found")
-                status, fence, lease, conversation_status = row
+                status, fence, lease, conversation_status, conversation_id = row
                 if conversation_status != ConversationStatus.ACTIVE.value:
                     raise InvalidTransition("conversation is terminal")
                 if (
@@ -753,6 +1264,29 @@ class ConversationRepository:
                     )
                     status = "QUEUED"
                 if status not in ("QUEUED", "RETRY_WAIT"):
+                    return None
+                cursor.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    (f"{owner_id}:run-concurrency",),
+                )
+                cursor.execute(
+                    """SELECT count(*) FROM ai.ai_run r
+                    JOIN ai.conversation c ON c.id = r.conversation_id
+                    WHERE c.owner_id = %s AND r.id <> %s AND r.status = 'RUNNING'
+                        AND r.lease_expires_at > now()""",
+                    (owner_id, run_id),
+                )
+                if _required_row(cursor)[0] >= concurrent_limit:
+                    return None
+                cursor.execute(
+                    """SELECT EXISTS (
+                    SELECT 1 FROM ai.ai_run
+                    WHERE conversation_id = %s AND id <> %s AND status = 'RUNNING'
+                        AND lease_expires_at > now()
+                    )""",
+                    (conversation_id, run_id),
+                )
+                if _required_row(cursor)[0]:
                     return None
                 new_fence = cast(int, fence) + 1
                 cursor.execute(
@@ -804,16 +1338,34 @@ class ConversationRepository:
                 )
                 return cursor.rowcount == 1
 
-    def cancel_conversation(self, owner_id: UUID, conversation_id: UUID) -> bool:
+    def cancel_conversation(
+        self,
+        owner_id: UUID,
+        conversation_id: UUID,
+        expected_row_version: int | None = None,
+    ) -> bool:
         """Cancel only active conversations with no unresolved submit attempt."""
 
         with self._connection.transaction():
             conversation = self._lock_owned_conversation(owner_id, conversation_id)
             if conversation.status is not ConversationStatus.ACTIVE:
                 return False
+            if (
+                expected_row_version is not None
+                and conversation.row_version != expected_row_version
+            ):
+                raise InvalidTransition("conversation version changed")
             if self._has_unresolved_attempt(conversation_id):
                 return False
             with self._connection.cursor() as cursor:
+                cursor.execute(
+                    """UPDATE ai.ai_run SET status = 'CANCELLED',
+                        completed_at = now(), lease_expires_at = NULL,
+                        updated_at = now()
+                    WHERE conversation_id = %s AND status IN
+                        ('QUEUED', 'RUNNING', 'RETRY_WAIT')""",
+                    (conversation_id,),
+                )
                 cursor.execute(
                     """
                     UPDATE ai.conversation SET status = 'CANCELLED', updated_at = now(),
@@ -861,7 +1413,17 @@ class ConversationRepository:
                     """,
                     (cleanup_time, cleanup_time, batch_size, cleanup_time),
                 )
-                return tuple(row[0] for row in cursor.fetchall())
+                expired = tuple(row[0] for row in cursor.fetchall())
+                if expired:
+                    cursor.execute(
+                        """UPDATE ai.ai_run SET status = 'CANCELLED',
+                            completed_at = now(), lease_expires_at = NULL,
+                            updated_at = now()
+                        WHERE conversation_id = ANY(%s) AND status IN
+                            ('QUEUED', 'RUNNING', 'RETRY_WAIT')""",
+                        (list(expired),),
+                    )
+                return expired
 
     def _lock_owned_conversation(
         self, owner_id: UUID, conversation_id: UUID

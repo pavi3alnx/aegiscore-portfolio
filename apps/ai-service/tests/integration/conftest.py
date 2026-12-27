@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from secrets import token_urlsafe
 from typing import Any
 
@@ -18,17 +18,19 @@ from psycopg.conninfo import make_conninfo
 
 from app.db.identity import assert_ai_test_database
 
+os.environ.setdefault("AI_PROVIDER", "stub")
+
 MIGRATOR_ROLE = "aegiscore_ai_migrator_test"
 RUNTIME_ROLE = "aegiscore_ai_runtime_test"
 
 
 @dataclass(frozen=True)
 class TestDatabaseRoles:
-    admin_url: str
+    admin_url: str = field(repr=False)
     migration_role: str
     runtime_role: str
-    migration_url: str
-    runtime_url: str
+    migration_url: str = field(repr=False)
+    runtime_url: str = field(repr=False)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -130,7 +132,7 @@ def _grant_ai_runtime_privileges(roles: TestDatabaseRoles) -> None:
                     "safe_failure_code",
                     "updated_at",
                 ),
-                "client_request_replay": ("status", "response"),
+                "client_request_replay": ("status", "response", "expires_at"),
                 "submission_attempt": ("status", "express_response", "updated_at"),
             }
             for table, columns in updates.items():
