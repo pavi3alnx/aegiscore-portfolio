@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import jwt from "jsonwebtoken";
 import request from "supertest";
 import { createApp } from "../src/app.js";
@@ -74,6 +74,169 @@ test("request workflow, isolation and concurrency", async (t) => {
     log: [],
   });
   try {
+    await t.test(
+      "receipt replay survives requester-role removal but still requires an active session",
+      async () => {
+        const requesterRole = await prisma.role.findUniqueOrThrow({
+          where: { name: "REQUESTER" },
+        });
+        const key = `phase2-replay-${randomUUID()}`;
+        const original = await submitRequest("9999", key).expect(201);
+        const requestId = original.body.request.id;
+        const requestsAfterCreate = await prisma.request.count();
+        const eventsAfterCreate = await prisma.auditEvent.count();
+        const assignmentsAfterCreate = await prisma.approvalAssignment.count({
+          where: { requestId },
+        });
+
+        await prisma.userRole.delete({
+          where: {
+            userId_roleId: { userId: owner.id, roleId: requesterRole.id },
+          },
+        });
+        try {
+          const replay = await submitRequest("9999", key).expect(201);
+          assert.deepEqual(replay.body, original.body);
+          await submitRequest("9998", key)
+            .expect(409)
+            .expect((res) =>
+              assert.equal(res.body.error.code, "IDEMPOTENCY_CONFLICT"),
+            );
+          await submitRequest("9999", `new-${randomUUID()}`).expect(403);
+          assert.equal(await prisma.request.count(), requestsAfterCreate);
+          assert.equal(await prisma.auditEvent.count(), eventsAfterCreate);
+          assert.equal(
+            await prisma.approvalAssignment.count({ where: { requestId } }),
+            assignmentsAfterCreate,
+          );
+
+          const csrf = randomBytes(32).toString("base64url");
+          const cookieToken = jwt.sign({ csrf }, config.secret, {
+            subject: owner.id,
+            issuer: config.issuer,
+            audience: config.audience,
+            expiresIn: 900,
+          });
+          const cookieReplay = () =>
+            request(app)
+              .post("/api/v1/requests")
+              .set("Cookie", `__Host-aegiscore=${cookieToken}`)
+              .set("Origin", config.webOrigin)
+              .set("Idempotency-Key", key)
+              .send(body());
+          await cookieReplay().expect(403);
+          const acceptedCookieReplay = await cookieReplay()
+            .set("X-CSRF-Token", csrf)
+            .expect(201);
+          assert.deepEqual(acceptedCookieReplay.body, original.body);
+          await cookieReplay()
+            .set("Origin", "https://attacker.example")
+            .set("X-CSRF-Token", csrf)
+            .expect(403);
+
+          const expiredToken = jwt.sign({}, config.secret, {
+            subject: owner.id,
+            issuer: config.issuer,
+            audience: config.audience,
+            expiresIn: -1,
+          });
+          await request(app)
+            .post("/api/v1/requests")
+            .auth(expiredToken, { type: "bearer" })
+            .set("Idempotency-Key", key)
+            .send(body())
+            .expect(401);
+
+          const revokedToken = token(owner.id);
+          await prisma.revokedToken.create({
+            data: {
+              tokenHash: createHash("sha256")
+                .update(revokedToken)
+                .digest("hex"),
+              expiresAt: new Date(Date.now() + 60_000),
+            },
+          });
+          try {
+            await request(app)
+              .post("/api/v1/requests")
+              .auth(revokedToken, { type: "bearer" })
+              .set("Idempotency-Key", key)
+              .send(body())
+              .expect(401);
+          } finally {
+            await prisma.revokedToken.deleteMany({
+              where: {
+                tokenHash: createHash("sha256")
+                  .update(revokedToken)
+                  .digest("hex"),
+              },
+            });
+          }
+
+          await prisma.user.update({
+            where: { id: owner.id },
+            data: { isActive: false },
+          });
+          try {
+            await submitRequest("9999", key).expect(401);
+          } finally {
+            await prisma.user.update({
+              where: { id: owner.id },
+              data: { isActive: true },
+            });
+          }
+
+          const otherOwnerReplay = await request(app)
+            .post("/api/v1/requests")
+            .auth(token(admin.id), { type: "bearer" })
+            .set("Idempotency-Key", key)
+            .send(body())
+            .expect(201);
+          assert.notEqual(otherOwnerReplay.body.request.id, requestId);
+          assert.equal(otherOwnerReplay.body.request.requesterId, admin.id);
+        } finally {
+          await prisma.userRole.upsert({
+            where: {
+              userId_roleId: { userId: owner.id, roleId: requesterRole.id },
+            },
+            update: {},
+            create: {
+              userId: owner.id,
+              roleId: requesterRole.id,
+            },
+          });
+          await prisma.user.update({
+            where: { id: owner.id },
+            data: { isActive: owner.isActive },
+          });
+        }
+      },
+    );
+    await t.test(
+      "parallel exact receipt replays create one business request",
+      async () => {
+        const key = `parallel-replay-${randomUUID()}`;
+        const beforeRequests = await prisma.request.count();
+        const beforeEvents = await prisma.auditEvent.count();
+        const responses = await Promise.all(
+          Array.from({ length: 4 }, () =>
+            submitRequest("9999", key).expect(201),
+          ),
+        );
+        const ids = responses.map((res) => res.body.request.id);
+        assert.equal(new Set(ids).size, 1);
+        assert.equal(await prisma.request.count(), beforeRequests + 1);
+        assert.equal(await prisma.auditEvent.count(), beforeEvents + 1);
+        assert.equal(
+          await prisma.approvalAssignment.count({
+            where: { requestId: ids[0] },
+          }),
+          1,
+        );
+        for (const response of responses.slice(1))
+          assert.deepEqual(response.body, responses[0].body);
+      },
+    );
     await t.test(
       "submission validation and authorization create no misleading audit events",
       async () => {

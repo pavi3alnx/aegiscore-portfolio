@@ -13,7 +13,7 @@ export function requestRoutes(db: PrismaClient) {
     standardHeaders: "draft-8",
     legacyHeaders: false,
   });
-  router.post("/", requireRoles("REQUESTER"), async (req, res) => {
+  router.post("/", async (req, res) => {
     const result = await submitRequest(
       db,
       req.identity!.id,
