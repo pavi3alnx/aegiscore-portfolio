@@ -146,7 +146,7 @@ def test_direct_edit_resolves_without_discarding_evidence() -> None:
 def test_request_type_is_limited_to_existing_enum() -> None:
     assert RequestType("EXPENSE") is RequestType.EXPENSE
     with pytest.raises(ValueError):
-        RequestType("OTHER")  # type: ignore[arg-type]
+        RequestType("OTHER")
 
 
 def test_submission_mapping_has_exactly_the_existing_four_fields() -> None:
