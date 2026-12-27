@@ -56,6 +56,26 @@ async def test_health_routes_and_authenticated_ai_routes_are_exposed() -> None:
 
 
 @pytest.mark.asyncio
+async def test_forged_identity_headers_do_not_authenticate_ai_request() -> None:
+    app = _create_test_app()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/ai/v1/conversations",
+            headers={
+                "Origin": "https://portfolio.example",
+                "X-CSRF-Token": "c" * 43,
+                "X-Aegis-User-ID": "00000000-0000-4000-8000-000000000000",
+                "X-Aegis-User-Roles": "REQUESTER",
+            },
+            json={"clientRequestId": "00000000-0000-4000-8000-000000000001"},
+        )
+
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "UNAUTHENTICATED"
+
+
+@pytest.mark.asyncio
 async def test_unhandled_errors_return_sanitized_response() -> None:
     app = _create_test_app()
 

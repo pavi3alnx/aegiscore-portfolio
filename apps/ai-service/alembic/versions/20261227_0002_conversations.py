@@ -106,9 +106,7 @@ def upgrade() -> None:
         )
         """
     )
-    op.execute(
-        "ALTER TABLE ai.message ADD COLUMN run_id uuid"
-    )
+    op.execute("ALTER TABLE ai.message ADD COLUMN run_id uuid")
     op.execute(
         """
         ALTER TABLE ai.message
@@ -138,7 +136,9 @@ def upgrade() -> None:
             owner_id uuid NOT NULL,
             operation text NOT NULL,
             client_request_id uuid NOT NULL,
-            request_fingerprint bytea NOT NULL CHECK (octet_length(request_fingerprint) = 32),
+            request_fingerprint bytea NOT NULL CHECK (
+                octet_length(request_fingerprint) = 32
+            ),
             status text NOT NULL CHECK (status IN ('IN_PROGRESS', 'COMPLETED')),
             response jsonb,
             created_at timestamptz NOT NULL DEFAULT now(),
@@ -186,7 +186,9 @@ def upgrade() -> None:
                 RETURN NEW;
             END IF;
             IF NEW.status IS DISTINCT FROM OLD.status AND NOT (
-                OLD.status = 'ACTIVE' AND NEW.status IN ('SUBMITTED', 'CANCELLED', 'EXPIRED')
+                OLD.status = 'ACTIVE' AND NEW.status IN (
+                    'SUBMITTED', 'CANCELLED', 'EXPIRED'
+                )
             ) THEN
                 RAISE EXCEPTION 'invalid conversation status transition';
             END IF;
@@ -259,7 +261,8 @@ def upgrade() -> None:
             END IF;
             IF NEW.id IS DISTINCT FROM OLD.id
                 OR NEW.draft_version_id IS DISTINCT FROM OLD.draft_version_id
-                OR NEW.express_idempotency_key IS DISTINCT FROM OLD.express_idempotency_key
+                OR NEW.express_idempotency_key IS DISTINCT FROM
+                    OLD.express_idempotency_key
                 OR NEW.exact_payload IS DISTINCT FROM OLD.exact_payload
                 OR NEW.payload_sha256 IS DISTINCT FROM OLD.payload_sha256
                 OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
@@ -299,9 +302,12 @@ def upgrade() -> None:
                 RETURN NEW;
             END IF;
             IF NEW.status IS DISTINCT FROM OLD.status AND NOT (
-                (OLD.status = 'QUEUED' AND NEW.status IN ('RUNNING', 'CANCELLED', 'FAILED'))
+                (OLD.status = 'QUEUED' AND NEW.status IN (
+                    'RUNNING', 'CANCELLED', 'FAILED'
+                ))
                 OR (OLD.status = 'RUNNING' AND NEW.status IN (
-                    'RETRY_WAIT', 'SUCCEEDED', 'FAILED', 'REFUSED', 'CANCELLED', 'INTERRUPTED'
+                    'RETRY_WAIT', 'SUCCEEDED', 'FAILED', 'REFUSED', 'CANCELLED',
+                    'INTERRUPTED'
                 ))
                 OR (OLD.status = 'RETRY_WAIT' AND NEW.status IN (
                     'RUNNING', 'FAILED', 'CANCELLED', 'INTERRUPTED'
@@ -327,7 +333,9 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.execute("DROP TABLE IF EXISTS ai.submission_attempt")
     op.execute("DROP TABLE IF EXISTS ai.client_request_replay")
-    op.execute("ALTER TABLE IF EXISTS ai.message DROP CONSTRAINT IF EXISTS message_run_fk")
+    op.execute(
+        "ALTER TABLE IF EXISTS ai.message DROP CONSTRAINT IF EXISTS message_run_fk"
+    )
     op.execute("DROP TABLE IF EXISTS ai.ai_run")
     op.execute("DROP TABLE IF EXISTS ai.draft_version")
     op.execute("DROP TABLE IF EXISTS ai.message")

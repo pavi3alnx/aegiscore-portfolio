@@ -1,0 +1,63 @@
+{
+  "dataset_version": "phase2-synthetic-v1",
+  "split": "development",
+  "owner": "AegisCore project owner",
+  "synthetic_only": true,
+  "cases": [
+    {
+      "id": "dev-complete-expense-001",
+      "messages": [
+        {
+          "role": "user",
+          "text": "EXPENSE category: travel reason: client meeting amount: 125.50"
+        }
+      ],
+      "expected": {
+        "evidence_provenance": "model_extraction",
+        "fields": {
+          "type": "EXPENSE",
+          "category": "travel",
+          "reason": "client meeting",
+          "amount": "125.50"
+        },
+        "missing_fields": [],
+        "conflicting_fields": [],
+        "next_action": "show_review",
+        "evidence": [
+          { "field": "type", "value": "EXPENSE" },
+          { "field": "category", "value": "travel" },
+          { "field": "reason", "value": "client meeting" },
+          { "field": "amount", "value": "125.50" }
+        ],
+        "refusal_behavior": "none"
+      }
+    },
+    {
+      "id": "dev-missing-amount-001",
+      "messages": [
+        {
+          "role": "user",
+          "text": "ACCESS category: analytics reason: enable dashboard permission"
+        }
+      ],
+      "expected": {
+        "evidence_provenance": "model_extraction",
+        "fields": {
+          "type": "ACCESS",
+          "category": "analytics",
+          "reason": "enable dashboard permission",
+          "amount": null
+        },
+        "missing_fields": ["amount"],
+        "conflicting_fields": [],
+        "next_action": "ask_clarification",
+        "evidence": [
+          { "field": "type", "value": "ACCESS" },
+          { "field": "category", "value": "analytics" },
+          { "field": "reason", "value": "enable dashboard permission" }
+        ],
+        "refusal_behavior": "none"
+      }
+    }
+  ]
+}

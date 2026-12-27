@@ -53,9 +53,27 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
 
     config = _alembic_config()
     command.upgrade(config, "head")
+    runtime_privilege_granter()
     _assert_ai_schema_and_revision(
         isolated_ai_test_database, public_tables_before, "20261227_0002"
     )
+    _assert_runtime_role_is_restricted(isolated_ai_test_roles)
+
+    command.upgrade(config, "head")
+    runtime_privilege_granter()
+    _assert_ai_schema_and_revision(
+        isolated_ai_test_database, public_tables_before, "20261227_0002"
+    )
+    _assert_runtime_role_is_restricted(isolated_ai_test_roles)
+
+    # Exercise the prior-revision-to-head upgrade on the same disposable database.
+    command.downgrade(config, "20261226_0001")
+    with psycopg.connect(isolated_ai_test_database) as connection:
+        assert_ai_test_database(connection)
+        revision_row = connection.execute(
+            "SELECT version_num FROM ai.alembic_version"
+        ).fetchone()
+        assert revision_row == ("20261226_0001",)
 
     command.upgrade(config, "head")
     runtime_privilege_granter()

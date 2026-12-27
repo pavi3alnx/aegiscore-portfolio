@@ -139,6 +139,8 @@ jobs:
         working-directory: apps/ai-service
       - run: uv run pytest tests/unit
         working-directory: apps/ai-service
+      - run: uv run pytest tests/evaluation
+        working-directory: apps/ai-service
       - run: uv run pytest -m integration tests/integration
         working-directory: apps/ai-service
       - name: Build AI service image
