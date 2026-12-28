@@ -116,15 +116,18 @@ access. Do not trust browser request fields or `requesterId`.
 
 ## pgvector and migration security
 
-The repository currently runs PostgreSQL 17 Alpine with a named persistent
-volume and no `vector` extension. The `1.0.0-pg17-bookworm` image tag is
-available, but its reviewed full OCI digest and target platform remain
-unselected. CI is `linux/amd64`; Compose platform support needs owner approval.
-The image changes Alpine to Bookworm while retaining PG17. A disposable
-restored-copy rehearsal must compare recorded database/collation versions and
-dependent indexes, rebuild any affected indexes before refreshing collation
-metadata, verify backup/restore, and run existing business regressions. Never
-reset, replace or delete the named volume as a test step.
+The repository's Compose database remains PostgreSQL 17 Alpine on its existing
+named persistent volume, without the `vector` extension. The verified
+Linux/AMD64 manifest for `pgvector/pgvector:1.0.0-pg17-bookworm` is pinned in CI
+and isolated disposable test environments as
+`sha256:35519c3e550002c96a1365dbca74da31f128f3fa26000fd69ed86f53c414b389`.
+The Compose database image is not changed because an existing-volume
+backup/restore and disposable collation/index compatibility rehearsal has not
+been completed. Before any future image rollout, compare recorded database and
+collation versions and dependent indexes on a disposable restored copy, rebuild
+affected indexes before refreshing collation metadata, verify backup/restore,
+and run existing business regressions. Never reset, replace, or delete the
+named volume as a test step.
 
 The pgvector 1.0.0 control file has no `trusted` setting. PostgreSQL documents
 that non-trusted extension installation ordinarily requires privileges on its

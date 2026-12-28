@@ -283,13 +283,15 @@ answers until that decision is approved. This record is AI operational evidence,
 not an Express business audit event and not tamper-resistant against a database
 superuser.
 
-The current Compose database is PostgreSQL 17. Use
-`pgvector/pgvector:1.0.0-pg17-bookworm@sha256:<reviewed-digest>` in Compose and
-CI, with an explicit approved OCI digest and target platform. CI currently runs
-on `linux/amd64`; the supported Compose platform remains an owner decision. Do
-not use a tag alone or silently run a different architecture. The exact digest,
-image platform, PostgreSQL server minor, extension files and `extversion` must
-be recorded and asserted.
+The current Compose database is PostgreSQL 17 Alpine with the existing
+persistent volume. The verified Linux AMD64 manifest for
+`pgvector/pgvector:1.0.0-pg17-bookworm` is pinned in CI and disposable test
+environments as `sha256:35519c3e550002c96a1365dbca74da31f128f3fa26000fd69ed86f53c414b389`.
+The current Compose `db` image is not changed: an existing-volume backup/restore
+and disposable collation/index compatibility rehearsal has not been completed.
+Use no tag-only image reference for the CI/disposable baseline. Record and
+assert the target platform, PostgreSQL server minor, extension files and
+`extversion`.
 
 The PostgreSQL 17 extension files are installed in the image, but a DBA—not
 Alembic or FastAPI—installs the extension into the administrator-provisioned

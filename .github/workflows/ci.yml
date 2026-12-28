@@ -102,7 +102,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17-alpine
+        image: pgvector/pgvector:1.0.0-pg17-bookworm@sha256:35519c3e550002c96a1365dbca74da31f128f3fa26000fd69ed86f53c414b389
         env:
           POSTGRES_DB: aegiscore_ai_test
           POSTGRES_USER: aegiscore_ai
@@ -110,6 +110,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
+          --platform linux/amd64
           --health-cmd "pg_isready -U aegiscore_ai -d aegiscore_ai_test"
           --health-interval 5s
           --health-timeout 3s

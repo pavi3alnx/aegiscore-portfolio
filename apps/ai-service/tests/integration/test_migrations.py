@@ -6,6 +6,7 @@ from typing import Any
 import psycopg
 import pytest
 from alembic.config import Config
+from psycopg import sql
 
 from alembic import command
 from app.db.identity import assert_ai_test_database
@@ -41,6 +42,11 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
 
     with psycopg.connect(isolated_ai_test_database) as connection:
         assert_ai_test_database(connection)
+        extension_before = connection.execute(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_extension "
+            "WHERE extname = 'vector')"
+        ).fetchone()
+        assert extension_before == (False,)
         ai_schema_row = connection.execute(
             "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'ai')"
         ).fetchone()
@@ -74,12 +80,18 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     )
     _assert_runtime_role_is_restricted(isolated_ai_test_roles)
 
+    # The Phase 2 baseline above must succeed before the separate DBA bootstrap.
+    _assert_migration_cannot_install_pgvector(isolated_ai_test_roles)
+    _bootstrap_pgvector(isolated_ai_test_roles)
+    _assert_pgvector_bootstrap(isolated_ai_test_roles)
+
     command.upgrade(config, "head")
     runtime_privilege_granter()
     _assert_ai_schema_and_revision(
         isolated_ai_test_database, public_tables_before, "20261227_0002"
     )
     _assert_runtime_role_is_restricted(isolated_ai_test_roles)
+    _assert_pgvector_bootstrap(isolated_ai_test_roles)
 
     # Exercise the prior-revision-to-head upgrade on the same disposable database.
     command.downgrade(config, "20261226_0001")
@@ -96,6 +108,127 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
         isolated_ai_test_database, public_tables_before, "20261227_0002"
     )
     _assert_runtime_role_is_restricted(isolated_ai_test_roles)
+    _assert_pgvector_bootstrap(isolated_ai_test_roles)
+
+
+def _bootstrap_pgvector(roles: Any) -> None:
+    """Perform the separately guarded CI DBA bootstrap after baseline upgrade."""
+
+    with psycopg.connect(roles.admin_url) as connection:
+        assert_ai_test_database(connection)
+        connection.execute("CREATE EXTENSION vector WITH SCHEMA ai")
+        connection.execute(
+            sql.SQL(
+                "ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA ai "
+                "REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC"
+            ).format(sql.Identifier(roles.migration_role))
+        )
+        connection.execute(
+            """
+            DO $$
+            DECLARE extension_function record;
+            BEGIN
+                FOR extension_function IN
+                    SELECT p.oid::regprocedure AS signature
+                    FROM pg_catalog.pg_proc AS p
+                    JOIN pg_catalog.pg_depend AS d
+                      ON d.classid = 'pg_catalog.pg_proc'::regclass
+                     AND d.objid = p.oid
+                     AND d.refclassid = 'pg_catalog.pg_extension'::regclass
+                    JOIN pg_catalog.pg_extension AS e ON e.oid = d.refobjid
+                    WHERE e.extname = 'vector' AND d.deptype = 'e'
+                LOOP
+                    EXECUTE format(
+                        'REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC',
+                        extension_function.signature
+                    );
+                END LOOP;
+            END $$
+            """
+        )
+        connection.execute(
+            sql.SQL(
+                "GRANT EXECUTE ON FUNCTION ai.cosine_distance(ai.vector, ai.vector) "
+                "TO {}"
+            ).format(sql.Identifier(roles.runtime_role))
+        )
+
+
+def _assert_pgvector_bootstrap(roles: Any) -> None:
+    with psycopg.connect(roles.admin_url) as connection:
+        assert_ai_test_database(connection)
+        extension = connection.execute(
+            """
+            SELECT e.extversion, n.nspname, pg_catalog.pg_get_userbyid(e.extowner)
+            FROM pg_catalog.pg_extension AS e
+            JOIN pg_catalog.pg_namespace AS n ON n.oid = e.extnamespace
+            WHERE e.extname = 'vector'
+            """
+        ).fetchone()
+        assert extension is not None
+        assert extension[:2] == ("1.0.0", "ai")
+        assert extension[2] not in {roles.migration_role, roles.runtime_role}
+        function_acl = connection.execute(
+            """
+            SELECT
+                has_function_privilege(
+                    %s, 'ai.cosine_distance(ai.vector, ai.vector)', 'EXECUTE'
+                ),
+                has_function_privilege(
+                    %s, 'ai.l2_distance(ai.vector, ai.vector)', 'EXECUTE'
+                ),
+                EXISTS (
+                    SELECT 1
+                    FROM pg_catalog.pg_proc AS p,
+                         LATERAL pg_catalog.aclexplode(
+                            COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))
+                         ) AS acl
+                    WHERE p.oid =
+                        'ai.cosine_distance(ai.vector, ai.vector)'::regprocedure
+                      AND acl.grantee = 0
+                      AND acl.privilege_type = 'EXECUTE'
+                )
+            """,
+            (roles.runtime_role, roles.runtime_role),
+        ).fetchone()
+        assert function_acl == (True, False, False)
+
+    with psycopg.connect(roles.runtime_url) as connection:
+        assert_ai_test_database(connection)
+        distance = connection.execute(
+            "SELECT ai.cosine_distance('[1,0]'::ai.vector, '[1,0]'::ai.vector)"
+        ).fetchone()
+        assert distance is not None and distance[0] == 0
+    with psycopg.connect(roles.runtime_url) as connection:
+        assert_ai_test_database(connection)
+        connection.commit()
+        connection.autocommit = True
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            connection.execute(
+                "SELECT ai.l2_distance('[1,0]'::ai.vector, '[0,1]'::ai.vector)"
+            )
+
+    for statement in (
+        "ALTER EXTENSION vector UPDATE TO '1.0.1'",
+        "DROP EXTENSION vector",
+    ):
+        with psycopg.connect(roles.migration_url) as connection:
+            assert_ai_test_database(connection)
+            connection.commit()
+            connection.autocommit = True
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                connection.execute(statement)
+
+
+def _assert_migration_cannot_install_pgvector(roles: Any) -> None:
+    """Prove only the separate DBA bootstrap can install pgvector."""
+
+    with psycopg.connect(roles.migration_url) as connection:
+        assert_ai_test_database(connection)
+        connection.commit()
+        connection.autocommit = True
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            connection.execute("CREATE EXTENSION vector WITH SCHEMA ai")
 
 
 def _assert_ai_schema_and_revision(

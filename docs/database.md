@@ -124,9 +124,29 @@ The migration role is separate and is used only by Alembic. It must not be avail
 
 For local Compose, store the two full PostgreSQL DSNs in these ignored files, with a newline-terminated value and no surrounding quotes:
 
-| Identity | Secret file | Consumer |
-| --- | --- | --- |
-| Runtime | `apps/ai-service/.compose-data/ai-runtime-database-url` | FastAPI via `AI_DATABASE_URL_FILE` |
+| Identity  | Secret file                                               | Consumer                                          |
+| --------- | --------------------------------------------------------- | ------------------------------------------------- |
+| Runtime   | `apps/ai-service/.compose-data/ai-runtime-database-url`   | FastAPI via `AI_DATABASE_URL_FILE`                |
 | Migration | `apps/ai-service/.compose-data/ai-migration-database-url` | `ai-migrate` via `AI_MIGRATION_DATABASE_URL_FILE` |
 
 The tracked `apps/ai-service/.env.example` contains placeholders only. Compose sets `AI_MIGRATION_EXPECTED_DATABASE` to the configured database name and waits for the migration job before starting FastAPI. The DSNs are read from mounted files; do not print them, put them in logs, or add the ignored directory to Git. Restart/recreate only the AI services after changing these files. Use distinct role passwords and do not share the Express JWT signing secret.
+
+### Phase 3 disposable pgvector baseline
+
+The AI CI and isolated disposable migration tests use the verified Linux AMD64
+manifest `pgvector/pgvector:1.0.0-pg17-bookworm@sha256:35519c3e550002c96a1365dbca74da31f128f3fa26000fd69ed86f53c414b389`.
+The image contains pgvector 1.0.0 extension files; it does not install the
+extension into a database. Tests first apply the Phase 2 Alembic baseline to
+the pre-created `ai` schema, then a separately guarded disposable-test DBA
+bootstrap installs and verifies `vector` in `ai`, revokes the extension's
+default `PUBLIC` function execution, and grants the runtime role only the
+cosine-distance function needed by the Phase 3 query. The Phase 3 vector
+migration then checks extension schema/version before creating vector objects.
+Alembic never installs, updates, or removes extensions.
+
+The existing Compose `db` service remains on its current PostgreSQL 17 Alpine
+image and named volume. Do not switch it to Bookworm until a verified backup
+and restore plus database/collation/index compatibility rehearsal succeeds on
+a disposable copy. Do not use the Compose development database for AI
+integration tests; those tests require the exact `aegiscore_ai_test` identity
+guard as their first SQL operation.

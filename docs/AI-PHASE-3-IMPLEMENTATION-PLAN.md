@@ -82,13 +82,16 @@ fields; API contract tests for role-specific routes and unknown fields.
 
 ## Task 2 — PostgreSQL/pgvector deployment and migration safety baseline
 
-**Goal:** Make PostgreSQL 17 pgvector available in disposable CI and local
-development while preserving the existing persistent data volume and
-non-superuser AI migration/runtime roles.
+**Goal:** Establish the PostgreSQL 17 pgvector baseline in CI and isolated
+disposable environments while preserving the existing persistent data volume
+and non-superuser AI migration/runtime roles. The current Compose `db` image
+stays unchanged until an existing-volume backup/restore and disposable
+collation/index compatibility rehearsal passes.
 
-**Expected files/modules:** `docker-compose.yml`, `.github/workflows/ci.yml`,
-AI database provisioning/runbook docs, `apps/ai-service/alembic/` migration
-preflight tests, disposable migration test harness.
+**Expected files/modules:** `.github/workflows/ci.yml`, AI database
+provisioning/runbook docs, `apps/ai-service/alembic/` migration preflight tests,
+disposable migration test harness. Compose runtime image replacement is gated
+and is not part of this safe baseline task.
 
 **Dependencies:** Task 1; project/database owner approval of image digest and
 platform. The Phase 2 DSN wiring is already merged. Actual runtime/migrator role,
@@ -96,11 +99,11 @@ platform. The Phase 2 DSN wiring is already merged. Actual runtime/migrator role
 additively before a database-backed Compose smoke test.
 
 **Implementation details:** Use
-`pgvector/pgvector:1.0.0-pg17-bookworm@sha256:<reviewed-digest>`. Pin a full OCI
-digest and explicit platform; CI currently runs `linux/amd64`, while the
-supported local/production platform requires owner approval. Record digest,
-platform, PG server minor, and `vector` extension version. Do not switch the
-existing named volume directly. First rehearse on a disposable restored copy,
+`pgvector/pgvector:1.0.0-pg17-bookworm@sha256:35519c3e550002c96a1365dbca74da31f128f3fa26000fd69ed86f53c414b389`,
+the verified Linux AMD64 manifest, in CI and isolated disposable environments.
+Record digest, platform, PG server minor, and `vector` extension version. Do
+not switch the existing named volume directly. First rehearse on a disposable
+restored copy,
 including database/collation version inventory, dependent-index inspection,
 index rebuild if needed, backup/restore, and business regression checks.
 
