@@ -7,6 +7,9 @@ Implement the Phase 3 architecture in
 stub and synthetic-only corpus throughout this phase. No live LLM or embedding
 provider, production policy source, OCR, Risk Agent, Audit Agent, automatic
 approval/rejection, or public-schema business-table change is included.
+Project-owner-approved policy decisions are recorded in
+[`AI-POLICY-GOVERNANCE.md`](AI-POLICY-GOVERNANCE.md); legal/privacy and
+deployment prerequisites remain separate gates.
 
 **Current baseline:** Phase 2 runtime DSN wiring and schema-scoped migration
 privileges are merged in `afea49e4a87a05255c4724dd82504bde43788e68`. Compose
@@ -28,41 +31,49 @@ with its dependents.
 **Goal:** Lock source ownership, audience, lifecycle, citation, retention and
 administrator contracts before accepting any document.
 
-**Expected files/modules:** `docs/policy-governance.md` or equivalent decision
+**Expected files/modules:** `docs/AI-POLICY-GOVERNANCE.md` decision
 record; API contract types under `apps/ai-service/app/policies/`; test fixture
 label schema. No core Prisma schema changes.
 
-**Dependencies:** Project owner and designated policy owner decisions. Phase 2
+**Dependencies:** The project-owner product baseline is recorded; a named
+policy owner and external approvals remain gates for real policy data. Phase 2
 runtime wiring is implemented; actual database role/schema/DSN provisioning is
 a deployment gate before any database-backed operation.
 
-**Implementation details:** Define accepted PDF/text profile, upload limits,
-policy owner/reviewer, audience model, effective date and conflict rules,
-publication/withdrawal authority, source-of-truth hierarchy, review and
-correction process, retention/deletion/legal hold, synthetic-only flag, citation
-response, and which request roles may see published text. Define the fixed
+**Implementation details:** Record the approved PDF/DOCX/TXT product profile
+and the remaining parser library/license and engineering limits as gates.
+Record who will serve as policy owner/reviewer, source-of-truth evidence,
+review/correction process, retention/deletion/legal hold, synthetic-only flag,
+citation response, and any audience beyond exact existing Express request
+history access. Category assignment and authoritative selection are Admin
+actions. Conflicting authoritative evidence blocks retrieval for that category
+until Admin records a resolution. Define the fixed
 Express request-context contract before Task 8: `POST
 /internal/v1/requests/policy-context` on the private TLS listener; body only
 `requestId`; forward the original cookie, exact Origin, CSRF token, correlation
 ID and fixed service-auth headers. Express returns the allowlisted request
 projection, `submittedAt`, request version/status and a `validUntil` no more
-than 30 seconds away after its own current authorization. Decide current versus
-historical approver access and closed-request behavior. The repository has no
-tenant/department attributes; do not imply that role filters provide tenant
-isolation.
+than 30 seconds away after its own current authorization. Use the exact
+existing `requestHistory` predicate: requester, current ADMIN, or current
+APPROVER assigned to the request. Distinguish active-stage and historical
+assignment and preserve closed-request behavior. Use Express `submittedAt` as
+the approved policy date. Omit amount pending an approved retrieval need. The
+repository has no tenant/department attributes; do not imply that role filters
+provide tenant isolation.
 
 **Security requirements:** No upload, search, or document parse starts until an
 admin role, document audience, and data handling contract is explicit. No real
 documents in dev, tests, fixtures, or CI.
 
 **Acceptance criteria:** Typed route/payload examples distinguish document,
-immutable version, processing-run state, audience, publication interval,
-request-context identity, `as_of` policy date and citation evidence. The
-proposed initial request-context rule is owner/admin/current pending assigned
-approver only; historical approvers and closed requests are denied. Mark that
-rule and use of `submittedAt` as owner approvals, not accepted decisions, until
-signed off. A forged or browser-selected actor/scope cannot change
-authorization.
+immutable version, processing-run state, exact category assignments,
+authoritative selection, explicit unresolved/resolved category-conflict record,
+publication interval, request-context relationship,
+`submittedAt` policy date and citation evidence. A forged or browser-selected
+actor/scope cannot change authorization. Express context access is regression-
+tested against the existing `requestHistory` predicate, including historical
+assignments and closed requests; no access is broadened. Product decisions and
+unresolved external approvals are separate in the governance record.
 
 **Required tests:** Schema validation for size/media/audience/date/version
 fields; API contract tests for role-specific routes and unknown fields.
@@ -162,7 +173,8 @@ precondition, not a code prerequisite to unit tests.
 
 **Implementation details:** Encode the version and processing-run state
 machines separately; store immutable source versions/hashes, publication and
-effective interval, parser/chunker versions, idempotent per-stage keys,
+effective interval, parser/chunker versions, exact category assignments and
+Admin-owned conflict records, idempotent per-stage keys,
 attempt/lease/fencing, stable chunk IDs, model-profile metadata and exact
 embedding provenance. Use UUID IDs (no sequences). The only Phase 3 vector is
 the Task 2 `synthetic-v1` `vector(8)` profile; dimension is enforced by the
@@ -177,8 +189,8 @@ and admin event; `SELECT` only on embedding profile; `UPDATE` only on version
 status/effective/review/publish/withdraw timestamps and processing status/
 attempt/lease/fencing/timestamps/safe failure code. Do not grant table-level
 UPDATE, DELETE, or TRUNCATE. `policy_admin_event` remains append-only by both
-privileges and trigger. The exact-scan `<->` operator invokes
-`ai.l2_distance(ai.vector, ai.vector)`: the DBA bootstrap revokes default
+privileges and trigger. The exact-scan `<=>` operator invokes
+`ai.cosine_distance(ai.vector, ai.vector)`: the DBA bootstrap revokes default
 `PUBLIC` execution from pgvector functions in `ai`, then grants the runtime
 role `EXECUTE` only on that exact function. Verify the vector query succeeds
 and unrelated vector functions remain unavailable. Do not grant `EXECUTE` on
@@ -223,7 +235,7 @@ Compose worker service and spool mounts; parser unit/security tests.
 network/image baseline. It can proceed in parallel with Task 3 after those
 interfaces are accepted.
 
-**Implementation details:** Accept only PDF and UTF-8 text. Use fixed local
+**Implementation details:** Accept PDF, DOCX and UTF-8 text. Use fixed local
 parsers; no OCR, external fetch, embedded file extraction, script execution,
 shell arguments from content, or generic converter plugin. Run a separate
 non-root, read-only container with no network, no DB/provider/service secrets,
@@ -258,7 +270,7 @@ exceed declared resource limits or produce executable HTML/commands. Output
 preserves page and section evidence boundaries and is accepted only for its
 exact digest/version/tool/fence.
 
-**Required tests:** Synthetic valid PDF/TXT; invalid magic/MIME mismatch;
+**Required tests:** Synthetic valid PDF/DOCX/TXT; invalid signature/MIME mismatch;
 encrypted, malformed, oversized, decompression-bomb-like and hostile-link/PDF
 cases; worker network denial and secret absence; timeout/crash/duplicate-task
 recovery; output schema/hash mismatch.
@@ -326,6 +338,11 @@ shown to the admin. Write `policy_admin_event` in the same transaction as each
 admin state change. Published versions are searchable only after Task 7 has a
 matching successful embedding run.
 
+Include Admin operations to list recorded category conflicts and resolve one
+with an expected version, rationale, exact policy/evidence references, and an
+append-only event in the same transaction. AI cannot infer or select the
+resolution.
+
 **Security requirements:** Re-resolve cookie/Origin/CSRF for every mutation;
 require active `ADMIN` from Express on each call. Admin role revocation takes
 effect on the next request. Use no-store, sanitized errors, fixed route set,
@@ -337,7 +354,9 @@ same ID/different payload conflicts; parallel publication cannot overlap;
 review and publish refer to the exact source digest/chunk hashes/version; actor
 and version appear in append-only audit; no draft data is returned to a
 non-admin; no browser-provided scope broadens visibility. Rejected versions
-cannot be published and withdrawn versions cannot be restored in place.
+cannot be published and withdrawn versions cannot be restored in place. An
+unresolved active conflict blocks category analysis before ranking; only an
+Admin-authored resolution with rationale and evidence references clears it.
 
 **Required tests:** Missing/expired/revoked session, invalid CSRF/Origin,
 non-admin, forged identity/scope, role removal between upload and publish,
@@ -359,7 +378,7 @@ region and data-processing contract are not approved and remain disabled.
 
 **Implementation details:** Define an `EmbeddingProvider` protocol and one
 deterministic test-only `synthetic-v1` profile: dimension 8, fixed in the SQL
-`vector(8)` typmod, L2 metric, and no runtime profile switching. Track immutable
+`vector(8)` typmod, cosine metric, and no runtime profile switching. Track immutable
 profile/version and chunk content hash. Embedding runs begin only for published
 versions; query only rows whose matching embed run succeeded and whose policy
 version is published, effective at the authorized `as_of`, and in the
@@ -384,7 +403,8 @@ optimization decision.
 stale embedding hash; incomplete embedding run; withdrawal/effective-time
 filters; audience boundaries; zero unauthorized retrieval; top-k and context
 caps; documented conflicting pair present in the candidate set; no claim that
-an absent conflict was disproven; no public-schema access.
+an absent conflict was disproven; recorded unresolved conflict blocks before
+ranking; no public-schema access.
 
 **Suggested commit:** `feat(ai): add policy embeddings and scoped pgvector search`
 
@@ -408,13 +428,15 @@ in Task 1 and implemented/tested here.
 exact Origin, CSRF token, correlation ID and existing service ID/key-ID/
 credential headers over verified internal TLS. Express authenticates and
 authorizes the request, then returns only `requestId`, request version/status,
-UTC `submittedAt`, type, category, reason, optional owner-approved amount, and
+UTC `submittedAt`, type, category, reason, caller flags, and
 `validUntil <= now + 30 seconds`. FastAPI uses it in memory for one operation,
-never caches or persists the context, and rejects it after expiry. The
-recommended conservative rule is owner/admin/current pending assigned
-approver; historical approvers and closed requests are denied. These are
-explicit owner/security approvals, not accepted decisions. Until approved,
-request-specific explanations remain disabled. No AI-service Prisma access.
+never caches or persists the context, and rejects it after expiry. Express uses
+exactly the existing request-history predicate: requester, current ADMIN, or
+current APPROVER assigned to the request. It distinguishes current active-stage
+assignment from historical assignment and preserves existing closed-request
+history access. This future endpoint does not exist yet and must be tested to
+prove it does not broaden access. `submittedAt` is the approved policy date;
+amount is omitted unless separately approved. No AI-service Prisma access.
 The Phase 3 stub returns deterministic extractive claims or
 insufficient/conflicting-evidence state with exact citations. UI cites
 document/version/section/pages and labels explanation advisory.
@@ -428,9 +450,10 @@ recommendation, or decision action. Escaping only; no rendered document HTML.
 
 **Acceptance criteria:** A citation resolves to immutable version/hash/page/
 section and a persisted answer-evidence row with exact version/chunk IDs and UTC
-retrieval time. Only current Express-authorized request context is used;
-forged fields/roles, historical approvers, closed requests (until approved),
-and expired context are denied. Withdrawal is reflected in later searches.
+retrieval time. Express request-context authorization exactly matches existing
+request-history visibility; forged fields/roles and expired context are denied.
+Historical assignments and closed requests retain the behavior of
+`requestHistory`. Withdrawal is reflected in later searches.
 Existing approval and manual request controls remain unchanged.
 
 **Required tests:** Requester/assigned-approver/admin visibility; current vs
@@ -524,15 +547,15 @@ tests; dependency/audit and redacted secret scan; `git diff --check`.
 
 ## Required approvals and owners
 
-| Decision required                                                                                                                                              | Responsible owner                                   | Implementation gate                                                                                       | Consequence if unresolved                                                                                         |
-| -------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| Policy owner/reviewer, source authority, correction/version, publication/withdrawal, effective dates, and conflict precedence                                  | Project/product owner and named policy owner        | Before Task 1 sign-off or accepting any policy upload                                                     | Task 1 sign-off and all policy uploads remain blocked.                                                            |
-| Audience, role visibility, current/historical approver access, closed-request behavior, and whether amount is required for search                              | Project/security owner and policy owner             | Before policy retrieval or request-specific context is enabled                                            | Policy retrieval and request-specific context remain disabled; amount is omitted.                                 |
-| `submittedAt` versus another authoritative policy `as_of` date; classification, privacy basis, encryption, source/evidence retention, deletion, and legal hold | Project owner; privacy/legal input where applicable | Before production policy or answer evidence is stored                                                     | Request-specific historical retrieval and production policy/evidence storage remain disabled.                     |
-| Parser library/license, supported file profile, upload/page/decompression/output ceilings, and spool protocol                                                  | Project/engineering owner and security reviewer     | Before upload/parser exposure                                                                             | The parser worker does not accept files.                                                                          |
-| PostgreSQL 17 pgvector digest/platform, extension version, DBA bootstrap, backup/restore, collation/index check, and rollback procedure                        | Project/database/platform owner                     | Before pgvector CI baseline or Compose rollout                                                            | pgvector CI and Compose migration rollout remain blocked; the existing volume is not switched.                    |
-| Synthetic profile mechanics; separately select any production model/provider, dimension, metric, region, data terms, fallback, and enforceable budget          | Project owner with platform/security input          | Synthetic profile before Task 7 tests; production selections before live provider use or real policy data | Task 7 synthetic embedding tests wait for profile approval; live calls and real policy ingestion remain disabled. |
-| Evaluation dataset/label ownership, locked split, citation/retrieval criteria, latency/cost measures, and numeric release thresholds                           | Policy/evaluation owner and project owner           | Before production retrieval or any quality claim                                                          | Evaluation release gates and production quality claims remain blocked.                                            |
+| Decision required                                                                                                   | Responsible owner                                                             | Implementation gate                                          | Consequence if unresolved                                                                                                   |
+| ------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
+| Name the policy owner/reviewer and identify authoritative sources and conflict evidence                             | Project owner names the policy owner; policy owner supplies source governance | Before accepting any non-synthetic upload                    | Synthetic implementation may proceed; real policy upload/publication stays disabled.                                        |
+| Define production audience beyond the exact request-history authorization contract; decide whether amount is needed | Project/security owner and policy owner                                       | Before generic search or adding amount to context            | Generic search stays disabled and amount remains omitted.                                                                   |
+| Approve classification, privacy basis, storage encryption, evidence/source retention, deletion and legal hold       | Project owner; privacy/legal input as applicable                              | Before storing production policy data or answer evidence     | Production data/evidence storage stays disabled.                                                                            |
+| Approve parser libraries/licenses and operational file/resource limits                                              | Project/engineering owner and security reviewer                               | Before accepting real uploads                                | Synthetic parser tests may proceed; real upload remains disabled.                                                           |
+| Approve PG17 image digest/platform, DBA bootstrap, backup/restore, collation/index checks and rollback              | Project/database/platform owner and DBA                                       | Before pgvector CI/Compose rollout or existing-volume change | Isolated tests may proceed; rollout and volume change remain blocked.                                                       |
+| Production provider/model, dimension, metric, region, data terms, fallback and enforceable budget                   | Project owner with platform/security input                                    | Before any live call or real policy processing               | Provider-free synthetic implementation only. The synthetic 8D cosine profile is already the approved Phase 3 test mechanic. |
+| Assign evaluation dataset/label ownership, locked split, and numeric release thresholds                             | Project/evaluation owner; policy owner labels policy outcomes                 | Before production retrieval or quality claims                | Mechanical synthetic results only; production quality release remains blocked.                                              |
 
 ## Dependency order and parallel work
 

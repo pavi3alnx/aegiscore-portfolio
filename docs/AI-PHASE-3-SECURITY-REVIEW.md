@@ -9,14 +9,12 @@ merged `main` commit `afea49e4a87a05255c4724dd82504bde43788e68` and does not
 claim that Phase 3 policy features exist. This planning review does not approve
 implementation, production data, or a live provider.
 
-**Disposition: NOT READY for implementation until required owner decisions and
-deployment gates below are recorded.** The planning corrections now align the
-documents with the merged Phase 2 database wiring, place pgvector bootstrap
-before Alembic execution, and require source-mapped chunking before final
-review/publication. Synthetic-only implementation can proceed after its
-task-specific contracts and prerequisites are approved. Production policy
-ingestion and external model/embedding use remain blocked until their separate
-approvals are recorded. No Phase 3 feature may approve or reject a request.
+**Disposition: READY for synthetic-only implementation under the recorded
+project-owner product baseline; NOT READY for production policy data or live
+provider use.** The baseline is in
+[`AI-POLICY-GOVERNANCE.md`](AI-POLICY-GOVERNANCE.md). It does not grant legal,
+privacy, DBA, or deployment approval. Task-specific security and database gates
+still apply. No Phase 3 feature may approve or reject a request.
 
 ## Existing controls and deployment prerequisite
 
@@ -44,18 +42,20 @@ request. The fixed request-context operation is future work at
 body must contain only a request ID, with original cookie/Origin/CSRF and
 service-authenticated internal TLS. Express must enforce request visibility and
 return the minimal allowlisted context with a maximum 30-second validity. The
-proposed initial rule allows owner/admin/current pending assigned approver and
-denies historical approvers and closed requests, but that rule is not approved.
-Do not trust browser request fields or `requesterId`.
+new operation must use exactly the existing `requestHistory` predicate:
+requester, current ADMIN, or current APPROVER assigned to the request. It must
+label current active-stage versus historical assignment and preserve the
+history route's closed-request behavior. This future endpoint must not broaden
+access. Do not trust browser request fields or `requesterId`.
 
 ## Threats and mitigations
 
 | Severity | Threat                                                                                                 | Required mitigation and verification                                                                                                                                                                                                                                                                                      |
 | -------- | ------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| High     | Malicious or malformed PDF exhausts CPU/memory/disk or attacks parser dependencies                     | Separate non-root no-network worker; read-only root; bounded input/output spool, bytes/pages/decompression, CPU, memory, PIDs and time; strict PDF/TXT allowlist; fail closed. Test malformed/encrypted/oversized/decompression-heavy files and worker crash.                                                             |
+| High     | Malicious or malformed PDF/DOCX exhausts CPU/memory/disk or attacks parser dependencies                | Separate non-root no-network worker; read-only root; bounded input/output spool, bytes/pages/decompression, CPU, memory, PIDs and time; strict PDF/DOCX/TXT allowlist; fail closed. Test malformed/encrypted/oversized/decompression-heavy files and worker crash.                                                        |
 | High     | Prompt injection in policy text makes a model disclose data, call tools or misstate policy             | Treat extracted content as untrusted quoted evidence; no shell, arbitrary HTTP, SQL, URL fetch or model-selected tools; narrow typed input/output; evidence validator; synthetic injection tests. Prompts are not a security control.                                                                                     |
 | High     | User retrieves unpublished or restricted policy text through query filters or vector ranking           | Express-derived current identity/role; server-controlled audience; SQL filters for published/effective/authorized versions before ranking; admin-only draft reads. Zero-tolerance cross-scope tests, including forged scope and IDs.                                                                                      |
-| High     | Approver forges request fields/ID and receives data or an explanation for a request they cannot access | Require fixed internal Express request-context resolution using the original cookie, Origin and CSRF plus service credential/TLS. Express checks owner/current assigned approver/admin visibility and returns only an allowlisted projection. Endpoint is future work; no claims that it exists.                          |
+| High     | Approver forges request fields/ID and receives data or an explanation for a request they cannot access | Require fixed internal Express request-context resolution using the original cookie, Origin and CSRF plus service credential/TLS. Express checks exactly the existing request-history predicate and returns only an allowlisted projection. Endpoint is future work; no claims that it exists.                            |
 | High     | An unsupported explanation or citation causes an approval to rely on fabricated policy                 | Every claim must cite exact retrieved chunk, document version/hash, section and page range; deterministic validation; explicit insufficient/conflicting state; no answer from missing evidence. Human approval remains in Express. Zero tolerance for ungrounded accepted claims.                                         |
 | High     | pgvector extension installation gives Alembic or runtime superuser                                     | Pin/test the image; privileged DBA bootstrap only; the Phase 3 vector-dependent revision verifies extension schema/version and never creates, upgrades or drops it; runtime has no extension ownership or public business access. Negative privilege tests are release gates.                                             |
 | High     | Compose's automatic `ai-migrate upgrade head` races DBA extension bootstrap                            | Run the Phase 2 baseline explicitly before extension installation, then DBA bootstrap, then Phase 3 migration to head; full Compose startup is last. CI uses the same baseline/bootstrap/head order. Test the failure gate without granting Alembic superuser.                                                            |
@@ -80,11 +80,11 @@ Do not trust browser request fields or `requesterId`.
 - Admin upload, review, publish and withdraw require a fresh Express-resolved
   active `ADMIN` role and CSRF/Origin validation. A user-selected role,
   `uploaded_by`, audience, effective interval or state is ignored/rejected.
-- Ordinary policy retrieval returns only currently published, effective,
-  server-authorized audience rows. Admin-only review routes may access draft
-  content. There is no current tenant or department attribute; do not claim
-  tenant isolation. If narrower policy scope is required, implementation waits
-  for an authoritative Express identity/access model.
+- Generic search stays disabled until a production audience is approved.
+  Request-specific retrieval filters published/effective rows by exact category
+  and the Express-authorized request context. Admin-only review routes may
+  access draft content. There is no current tenant or department attribute; do
+  not claim tenant isolation.
 - Request-specific explanation uses an Express-authorized minimal context
   projection. FastAPI never queries Prisma or accepts browser-provided business
   data as proof of request access.
@@ -92,16 +92,16 @@ Do not trust browser request fields or `requesterId`.
   private TLS only, body `{ "requestId": "<UUID>" }`. Forward the original
   cookie, exact Origin, CSRF token, correlation ID and fixed service auth. Its
   response is only request ID/version/status, UTC `submittedAt`, type/category/
-  reason, optional owner-approved amount and `validUntil` (at most 30 seconds).
-  The current-versus-historical approver and closed-request policy remains an
-  explicit owner/security decision. Proposed safe default is owner/admin or
-  current pending assigned approver; deny historical approvers and closed
-  requests. Express alone makes the access decision.
-- Generic search uses current UTC time. Request-specific policy `as_of` is
-  proposed to use Express's `submittedAt`, but the policy owner must approve
-  this. Until approved, request-specific historical retrieval is disabled.
+  reason, caller authorization flags and `validUntil` (at most 30 seconds); amount is
+  omitted pending a separately approved retrieval need. The endpoint must
+  follow the existing request-history access predicate and preserve historical
+  assignment and closed-request behavior. Express alone makes the access
+  decision.
+- Generic search uses current UTC time and stays disabled until a production
+  audience is approved. Request-specific policy `as_of` uses Express's
+  `submittedAt` per the approved product baseline.
 - Runtime grants are explicit per table/column. UUID keys avoid sequences;
-  exact L2 retrieval uses pgvector's `l2_distance` with the narrow runtime
+  exact cosine retrieval uses pgvector's `cosine_distance` with the narrow runtime
   `EXECUTE` grant defined below. Additional callable functions require exact
   privileges and negative tests. Policy admin events are append-only via
   privileges and trigger, but remain separate from Express's business audit
@@ -154,7 +154,7 @@ CI uses an isolated pgvector-enabled PG17 database exactly named
 migrator/runtime roles and schema owner. Run as migrator to Phase 2 head
 `20261227_0002`; use a separately guarded CI DBA connection to install and
 verify pgvector in `ai`, revoke default `PUBLIC` execution from its functions,
-and grant the exact runtime L2 function; only the Phase 3 revision checks the
+and grant the exact runtime cosine function; only the Phase 3 revision checks the
 extension and CI then runs `alembic upgrade head` as migrator, followed by a
 repeat. Keep the API `aegiscore_test` database and its guard separate. Test
 fresh, repeat, prior-revision, restore, extension-location/version and
@@ -168,8 +168,8 @@ version, processing run, chunk, embedding, answer-evidence and admin-event
 tables, and `SELECT` only on embedding profiles. Column-level `UPDATE` is
 limited to version status/effective/review/publish/withdraw timestamps and
 processing status/attempt/lease/fencing/timestamps/safe failure code. No
-sequence is used. Exact L2 retrieval invokes pgvector's
-`ai.l2_distance(ai.vector, ai.vector)`: the DBA bootstrap must revoke default
+sequence is used. Exact cosine retrieval invokes pgvector's
+`ai.cosine_distance(ai.vector, ai.vector)`: the DBA bootstrap must revoke default
 `PUBLIC` execution from extension functions in `ai` and grant `EXECUTE` only
 on that function to the runtime role. Tests must prove the distance query works
 and unrelated vector functions are denied. Configure default privileges for
@@ -208,7 +208,9 @@ table access. Tests must prove allowed operations work and forbidden ones fail.
 8. An explicit competing pair already present in retrieved candidates is both
    cited and marked conflicting; the response never claims top-k proves no
    other conflict exists. No precedence is synthesized and no request is
-   approved/rejected.
+   approved/rejected. A recorded unresolved category conflict blocks analysis
+   before ranking; only an Admin resolution with version precondition and
+   evidence references can clear it.
 9. Concurrent publish, reprocess, duplicate upload, worker crash, withdrawal and
    deletion races preserve version and idempotency invariants.
 10. DB guard is first SQL and rejects non-`aegiscore_ai_test` before fixture,
@@ -226,15 +228,15 @@ table access. Tests must prove allowed operations work and forbidden ones fail.
 
 ## Owner approvals and blockers
 
-| Decision required                                                                                                                                                                                        | Responsible owner                                | Implementation gate                                                                                        | Consequence if unresolved                                                                                         |
-| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| Name policy owner/reviewer; approve source authority, version correction, publication, withdrawal, effective-date, and conflict rules                                                                    | Project/product owner and named policy owner     | Before Task 1 sign-off or accepting any policy upload                                                      | Task 1 sign-off and all policy uploads remain blocked.                                                            |
-| Approve global audience, role visibility, current versus historical approver access, closed-request behavior, and whether amount is needed in search                                                     | Project/security owner and policy owner          | Before policy search or request-specific context is enabled                                                | Policy search and request-specific context remain disabled; amount is omitted.                                    |
-| Approve `submittedAt` (or another authoritative business date) as request-policy `as_of`; approve classification, privacy basis, storage encryption, source/evidence retention, deletion, and legal hold | Project owner; privacy/legal input as applicable | Before production policy data or request-answer evidence is stored                                         | Request-specific historical retrieval and production policy/evidence storage remain disabled.                     |
-| Approve parser library/license, file profile, upload/page/decompression/output limits, and spool isolation protocol                                                                                      | Project/engineering owner and security reviewer  | Before the parser worker accepts uploads                                                                   | The parser worker does not accept files.                                                                          |
-| Approve PG17 image digest/platform, extension version, DBA bootstrap, restored-copy/collation checks, and non-destructive rollback procedure                                                             | Project/database/platform owner                  | Before pgvector CI or Compose migration rollout                                                            | pgvector CI and Compose migration rollout remain blocked; the existing volume is not switched.                    |
-| Approve the synthetic profile mechanics; separately select any production model/provider, dimension, metric, region, data terms, fallback, and enforceable budget                                        | Project owner with platform/security input       | Synthetic profile before Task 7 tests; production selections before any live call or real policy ingestion | Task 7 synthetic embedding tests wait for profile approval; live calls and real policy ingestion remain disabled. |
-| Assign evaluation dataset/label ownership, locked split, citation/retrieval criteria, latency/cost measures, and numeric release thresholds                                                              | Policy/evaluation owner and project owner        | Before production retrieval or quality claims                                                              | Evaluation release gates and production quality claims remain blocked.                                            |
+| Decision required                                                                                                                                                 | Responsible owner                                                             | Implementation gate                                          | Consequence if unresolved                                                            |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------ |
+| Name the policy owner/reviewer and identify authoritative sources and conflict evidence                                                                           | Project owner names the policy owner; policy owner supplies source governance | Before accepting any non-synthetic upload                    | Synthetic implementation may proceed; real policy upload/publication stays disabled. |
+| Define production audience beyond the exact request-history authorization contract; decide whether amount is needed                                               | Project/security owner and policy owner                                       | Before generic search or adding amount to context            | Generic search stays disabled and amount remains omitted.                            |
+| Approve classification, privacy basis, storage encryption, evidence/source retention, deletion and legal hold; `submittedAt` is already the approved product date | Project owner; privacy/legal input as applicable                              | Before storing production policy data or answer evidence     | Production data/evidence storage stays disabled.                                     |
+| Approve parser libraries/licenses and operational file/resource limits; PDF/DOCX/TXT support is the approved product profile                                      | Project/engineering owner and security reviewer                               | Before accepting real uploads                                | Synthetic parser tests may proceed; real upload remains disabled.                    |
+| Approve PG17 image digest/platform, DBA bootstrap, backup/restore, collation/index checks and rollback                                                            | Project/database/platform owner and DBA                                       | Before pgvector CI/Compose rollout or existing-volume change | Isolated tests may proceed; rollout and volume change remain blocked.                |
+| Select production model/provider, dimension, metric, region, data terms, fallback and enforceable budget; synthetic 8D cosine profile is approved                 | Project owner with platform/security input                                    | Before any live call or real policy processing               | Provider-free synthetic implementation only.                                         |
+| Assign evaluation dataset/label ownership, locked split, and numeric release thresholds                                                                           | Project/evaluation owner; policy owner labels policy outcomes                 | Before production retrieval or quality claims                | Mechanical synthetic results only; production quality release remains blocked.       |
 
 ## Final disposition
 

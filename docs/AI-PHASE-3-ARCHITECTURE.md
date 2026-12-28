@@ -16,6 +16,10 @@ Phase 3 does not add a Risk Agent, Audit Agent, automatic approval or rejection,
 live LLM/embedding calls, OCR, arbitrary URL fetching, a second vector database,
 or an additional general-purpose microservice.
 
+The project-owner-approved product baseline is recorded in
+[`AI-POLICY-GOVERNANCE.md`](AI-POLICY-GOVERNANCE.md). Legal/privacy and
+deployment approvals remain distinct gates.
+
 ## Verified repository baseline
 
 - The application is a React 19 / TypeScript / Vite web app, Express 5 API, and
@@ -76,11 +80,13 @@ review-state changes, publish, and withdraw. Do not accept identity, role,
 scope, or actor values from the browser. Admin role changes therefore take effect
 on the next operation, without a FastAPI role cache.
 
-The current app has no tenant, department, or policy-classification model. The
-initial synthetic design uses a server-controlled `ALL_ACTIVE_USERS` audience
-for published policy and permits authenticated app roles to retrieve only those
-published versions. An administrator can inspect unpublished versions. This
-global audience is a proposed test model, not an approved production scope.
+The current app has no tenant, department, or policy-classification model. An
+administrator assigns each policy version to one or more exact existing
+free-text request categories and explicitly marks authoritative sources. AI
+cannot select authority or invent/normalize a category. The initial synthetic
+fixture may use a global audience only as a test fixture; it is not an approved
+production audience. Generic policy search remains disabled until the runtime
+audience is approved. An administrator can inspect unpublished versions.
 
 The existing private Express operation
 `POST /internal/v1/session/resolve` authenticates a browser session but does not
@@ -94,8 +100,8 @@ forwards only the original `__Host-aegiscore` cookie, exact `Origin`,
 headers over CA- and hostname-verified TLS. It forwards no browser identity,
 role, request fields, arbitrary headers, or caller-controlled path. Express
 authenticates the active cookie session, validates Origin and CSRF, resolves
-current roles, and applies request visibility in Express before returning this
-allowlisted response shape:
+current roles, and applies exactly the existing `requestHistory` visibility
+predicate in Express before returning this allowlisted response shape:
 
 ```json
 {
@@ -106,27 +112,34 @@ allowlisted response shape:
   "type": "EXPENSE",
   "category": "<string>",
   "reason": "<string>",
-  "amount": "<decimal string>",
+  "caller": {
+    "isRequester": false,
+    "isAdmin": false,
+    "isCurrentAssignedApprover": false,
+    "hasHistoricalAssignment": false
+  },
   "validUntil": "<UTC timestamp no more than 30 seconds away>"
 }
 ```
 
-`amount` is omitted unless the policy owner approves that it is required for
-search. Express returns `Cache-Control: no-store`; FastAPI holds this context
-only in memory for one operation and rejects it after `validUntil`. The proposed
-safe initial rule allows the requester who owns the request, an admin, or an
-approver assigned to the current pending stage with no decision. Historical or
-previously assigned approvers are denied. Closed requests return
-`409 REQUEST_CONTEXT_UNAVAILABLE` for this first cut. These access and closed-
-request rules are proposals requiring policy/security owner approval; no
-request-specific explanation ships before approval. The owner must also confirm
-whether `submittedAt` is the correct effective-policy `as_of` date. Until then,
-historical request retrieval is disabled. The new route and its tests are an
-explicit Phase 3 implementation requirement.
+The actual allow rule is: requester, current `ADMIN`, or current `APPROVER`
+whose ID appears in that request's assignments, matching `requestHistory`.
+Express labels a pending active-stage assignment without a decision as
+`CURRENT_ASSIGNED_APPROVER`; any other existing assignment is
+`HISTORICAL_ASSIGNED_APPROVER`. Historical assignment and closed-request access
+remain allowed exactly where the existing history route allows them. This
+preserves current behavior and adds no visibility. Amount is omitted until its
+need for retrieval is approved. Express returns `Cache-Control: no-store`;
+FastAPI holds this context only in memory for one operation and rejects it after
+`validUntil`. Express `Request.submittedAt` is the product-approved effective
+policy `as_of` timestamp. The new route and its tests are future implementation
+requirements; the operation does not exist in the current source.
 
-If approved policy documents need narrower audiences than the current role
-model supports, production ingestion stays off until Express can resolve those
-scopes from authoritative identity attributes.
+If policy documents need narrower audiences than the current role model
+supports, generic search and production ingestion stay off until Express can
+resolve those scopes from authoritative identity attributes. The Phase 3
+synthetic corpus may test category filtering without claiming production
+audience isolation.
 
 No policy endpoint is a generic Express proxy. Add only fixed path/client
 operations. Use the existing CA/hostname-verified TLS and service credential
@@ -158,11 +171,13 @@ API or mount the Docker socket into FastAPI.
 
 ### Admin document lifecycle
 
-An administrator uploads PDF or UTF-8 plain text through a bounded same-origin
-FastAPI route. MIME declarations are advisory: validate extension allowlist,
-magic bytes, actual decoder behavior, byte count, page count, decompressed
-content, and parser output. Store the original immutable bytes and a SHA-256
-digest under `ai`; sanitize the display filename and never use it as a path.
+An administrator uploads PDF, DOCX, or UTF-8 plain text through a bounded
+same-origin FastAPI route. MIME declarations are advisory: validate extension
+allowlist, file signature/container structure, actual decoder behavior, byte
+count, page count, decompressed content, and parser output. DOCX is a ZIP
+container and must be checked for archive expansion and unsupported embedded
+content. Store the original immutable bytes and a SHA-256 digest under `ai`;
+sanitize the display filename and never use it as a path.
 Uploads are quarantined until parsing, deterministic chunking, and an admin
 review of the source and extracted sections succeeds.
 
@@ -172,17 +187,22 @@ before source-linked chunks are available. Embedding is a separate post-
 publication processing stage. A published version is searchable only after its
 matching embedding run succeeds.
 
-| From              | Event and guard                                                            | To                  | Rule                                                               |
-| ----------------- | -------------------------------------------------------------------------- | ------------------- | ------------------------------------------------------------------ |
-| New               | Admin upload passes request-size and media checks                          | `UPLOADED`          | Source bytes and digest are immutable                              |
-| `UPLOADED`        | The first stage is claimed with a fenced lease                             | `PROCESSING`        | Stage records bind exact source and tool/profile versions          |
-| `PROCESSING`      | Parse and chunk runs succeed and source maps validate                      | `REVIEW_REQUIRED`   | Embedding is not required for human review                         |
-| `PROCESSING`      | A stage fails permanently or exhausts bounded retries                      | `PROCESSING_FAILED` | Safe failure code only; this version cannot be published           |
-| `REVIEW_REQUIRED` | Admin approves exact source, extracted text, chunks, audience and interval | `PUBLISHED`         | Atomic interval check and append-only policy event required        |
-| `UPLOADED`        | Admin rejects before processing                                            | `REJECTED`          | Terminal; no retrieval                                             |
-| `REVIEW_REQUIRED` | Admin rejects after review                                                 | `REJECTED`          | Terminal; no retrieval                                             |
-| `PUBLISHED`       | Admin withdraws                                                            | `WITHDRAWN`         | Excluded from new retrieval; historical evidence remains traceable |
-| `PUBLISHED`       | A replacement version takes effect                                         | `PUBLISHED`         | Close the prior interval atomically; never rewrite its content     |
+| From              | Event and guard                                                                                   | To                  | Rule                                                               |
+| ----------------- | ------------------------------------------------------------------------------------------------- | ------------------- | ------------------------------------------------------------------ |
+| New               | Admin upload passes request-size and media checks                                                 | `UPLOADED`          | Source bytes and digest are immutable                              |
+| `UPLOADED`        | The first stage is claimed with a fenced lease                                                    | `PROCESSING`        | Stage records bind exact source and tool/profile versions          |
+| `PROCESSING`      | Parse and chunk runs succeed and source maps validate                                             | `REVIEW_REQUIRED`   | Embedding is not required for human review                         |
+| `PROCESSING`      | A stage fails permanently or exhausts bounded retries                                             | `PROCESSING_FAILED` | Safe failure code only; this version cannot be published           |
+| `REVIEW_REQUIRED` | Admin approves exact source, extracted text, chunks, category assignments, authority and interval | `PUBLISHED`         | Atomic interval check and append-only policy event required        |
+| `UPLOADED`        | Admin rejects before processing                                                                   | `REJECTED`          | Terminal; no retrieval                                             |
+| `REVIEW_REQUIRED` | Admin rejects after review                                                                        | `REJECTED`          | Terminal; no retrieval                                             |
+| `PUBLISHED`       | Admin withdraws                                                                                   | `WITHDRAWN`         | Excluded from new retrieval; historical evidence remains traceable |
+| `PUBLISHED`       | A replacement version takes effect                                                                | `PUBLISHED`         | Close the prior interval atomically; never rewrite its content     |
+
+Archiving is a separate logical-document operation recorded with an
+administrator event. It excludes all its versions from new requests without
+changing immutable version bytes or historical evidence. Controlled deletion
+is a separate audited operation and is forbidden while a legal hold exists.
 
 Only listed transitions are valid. `PROCESSING_FAILED`, `REJECTED`, and
 `WITHDRAWN` are terminal for that version. A retryable stage failure leaves the
@@ -191,9 +211,20 @@ version in `PROCESSING`; retry exhaustion or a permanent failure moves it to
 normalizer, or chunker output creates a new immutable version. Published source
 bytes, extracted text, chunk text, and hashes are never edited in place. The
 document row is locked while publishing so effective intervals for one logical
-document cannot overlap. Simultaneously effective versions of different
-policies can conflict; an admin must resolve policy precedence, not an AI
-answer.
+document cannot overlap. Simultaneously effective authoritative versions
+assigned to the same category can conflict; retrieval for that category is
+blocked until an administrator records a resolution. AI never chooses
+precedence.
+
+An unresolved conflict record is an explicit Admin-owned fact, scoped to an
+exact category, authoritative versions/evidence and effective interval. The
+request-specific query checks for such a record before ranking and returns
+`conflicting_sources` without proceeding while one is active. If conflicting
+authoritative passages are first observed in the bounded candidate set, return
+both citations and stop; top-k cannot prove that no other conflict exists.
+Only an Admin may record a resolution, with rationale and evidence references
+in the append-only policy event. A new version or effective interval may require
+a new conflict record.
 
 Each `policy_processing_run` represents one stage (`PARSE`, `CHUNK`, or
 `EMBED`) and is unique for version/source digest/tool versions/profile. Its
@@ -217,19 +248,21 @@ approval before production documents are accepted.
 All durable policy rows and vector indexes live only in `ai`; do not add policy,
 chunk, embedding, or document relations to Prisma's `public` business models.
 
-| Table                        | Purpose and important constraints                                                                                                                                                                                                                |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `ai.policy_document`         | Stable logical policy ID and creation metadata. No mutable current-version pointer; current applicability is derived from version status/intervals.                                                                                              |
-| `ai.policy_document_version` | Immutable version number, original bytes, normalized media type, SHA-256, upload actor, server-controlled audience, lifecycle, parser/chunker versions, effective interval, review/publish/withdraw timestamps. Unique `(document_id, version)`. |
-| `ai.policy_processing_run`   | Idempotent `PARSE`, `CHUNK`, or `EMBED` stage record keyed by version, source hash, tool versions, and profile; bounded status, attempt, lease/fencing, sanitized failure code, and timestamps.                                                  |
-| `ai.policy_chunk`            | Immutable chunk ID, version ID, ordinal, normalized section path, page start/end, text and text hash. Unique `(version_id, ordinal)` and indexes by version/section.                                                                             |
-| `ai.embedding_profile`       | Non-secret model/provider label, immutable model version, dimensions and distance metric. No credentials. A profile change creates a new identity.                                                                                               |
-| `ai.policy_chunk_embedding`  | Chunk ID, profile ID, `vector(8)` synthetic vector, source chunk hash and created time. Unique `(chunk_id, profile_id, source_hash)`.                                                                                                            |
-| `ai.policy_answer_evidence`  | Persisted bounded reference from an answer/run to exact chunk/version IDs, content hash, and UTC retrieval timestamp; never a duplicate policy body.                                                                                             |
-| `ai.policy_admin_event`      | Append-only upload/review/publish/withdraw actor, action, document/version IDs, source hash, scope/effective metadata, timestamp and correlation ID; no full document text.                                                                      |
+| Table                           | Purpose and important constraints                                                                                                                                                                                                                |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ai.policy_document`            | Stable logical policy ID and creation metadata. No mutable current-version pointer; current applicability is derived from version status/intervals.                                                                                              |
+| `ai.policy_document_version`    | Immutable version number, original bytes, normalized media type, SHA-256, upload actor, server-controlled audience, lifecycle, parser/chunker versions, effective interval, review/publish/withdraw timestamps. Unique `(document_id, version)`. |
+| `ai.policy_category_assignment` | Administrator-assigned exact category strings and an explicit authoritative marker bound to a policy version; uniqueness and publication constraints prevent ambiguous assignments.                                                              |
+| `ai.policy_category_conflict`   | Admin-recorded unresolved/resolved conflict scoped to category, authoritative version/evidence references and effective interval; an unresolved active row blocks request analysis.                                                              |
+| `ai.policy_processing_run`      | Idempotent `PARSE`, `CHUNK`, or `EMBED` stage record keyed by version, source hash, tool versions, and profile; bounded status, attempt, lease/fencing, sanitized failure code, and timestamps.                                                  |
+| `ai.policy_chunk`               | Immutable chunk ID, version ID, ordinal, normalized section path, page start/end, text and text hash. Unique `(version_id, ordinal)` and indexes by version/section.                                                                             |
+| `ai.embedding_profile`          | Non-secret model/provider label, immutable model version, dimensions and distance metric. No credentials. A profile change creates a new identity.                                                                                               |
+| `ai.policy_chunk_embedding`     | Chunk ID, profile ID, `vector(8)` synthetic vector, source chunk hash and created time. Unique `(chunk_id, profile_id, source_hash)`.                                                                                                            |
+| `ai.policy_answer_evidence`     | Persisted bounded reference from an answer/run to exact chunk/version IDs, content hash, and UTC retrieval timestamp; never a duplicate policy body.                                                                                             |
+| `ai.policy_admin_event`         | Append-only upload/review/category/authority/publish/withdraw/archive/deletion/conflict-resolution actor, action, document/version IDs, hashes and metadata; no full document text.                                                              |
 
 Phase 3 uses exactly one immutable, non-semantic `synthetic-v1` profile with
-dimension 8 and L2 distance. The SQL column is `vector(8)` and the profile row
+dimension 8 and cosine distance. The SQL column is `vector(8)` and the profile row
 is constrained to that profile and dimension; this does not rely on a CHECK
 constraint reading another table. No runtime profile switching is allowed.
 Production model, dimension, metric, provider and region remain unapproved and
@@ -273,9 +306,10 @@ Alembic never installs, upgrades, or drops the extension.
 Runtime access is additive to the existing Phase 2 grants and remains limited
 to `ai`. Use UUID primary keys for Phase 3 tables, so this design requires no
 new sequences. Grant `CONNECT` and `USAGE ON SCHEMA ai`; grant `SELECT, INSERT`
-on `policy_document`, `policy_document_version`, `policy_processing_run`,
-`policy_chunk`, `policy_chunk_embedding`, `policy_answer_evidence`, and
-`policy_admin_event`; grant no runtime writes on `embedding_profile`. Grant
+on `policy_document`, `policy_document_version`, `policy_category_assignment`,
+`policy_category_conflict`, `policy_processing_run`, `policy_chunk`,
+`policy_chunk_embedding`, `policy_answer_evidence`, and `policy_admin_event`;
+grant no runtime writes on `embedding_profile`. Grant
 column-level `UPDATE` only on `policy_document_version.status`,
 `effective_from`, `effective_until`, `reviewed_at`, `published_at`, and
 `withdrawn_at`, and on `policy_processing_run.status`, `attempt`,
@@ -285,10 +319,10 @@ must reject updates outside legal transitions. `policy_admin_event` is
 append-only: the runtime role has no `UPDATE`, `DELETE`, or `TRUNCATE` grant,
 and a trigger rejects mutation. Runtime cannot read or modify
 `ai.alembic_version`, create schema objects, or access Prisma business tables.
-The planned exact-scan query uses pgvector's `<->` operator, implemented by
-`ai.l2_distance(ai.vector, ai.vector)`. During DBA bootstrap, revoke the
+The planned exact-scan query uses pgvector's `<=>` operator, implemented by
+`ai.cosine_distance(ai.vector, ai.vector)`. During DBA bootstrap, revoke the
 extension functions' default `PUBLIC` execution in `ai`, then grant the runtime
-role `EXECUTE` only on that exact L2 function. Test that the runtime distance
+role `EXECUTE` only on that exact cosine function. Test that the runtime distance
 query works and unrelated vector functions are not executable. Do not grant
 `EXECUTE` on all functions in the schema. Configure
 `ALTER DEFAULT PRIVILEGES FOR ROLE aegiscore_ai_migrator REVOKE EXECUTE ON
@@ -318,7 +352,7 @@ owns DDL objects; runtime does not own policy, embedding, or audit tables.
    `pg_extension.extversion` and `pg_namespace.nspname` rather than trusting
    `CREATE EXTENSION IF NOT EXISTS`. Revoke default `PUBLIC` execution from
    pgvector functions in `ai`, then grant runtime `EXECUTE` only on
-   `ai.l2_distance(ai.vector, ai.vector)` for the planned exact scan. Verify
+   `ai.cosine_distance(ai.vector, ai.vector)` for the planned exact scan. Verify
    the resulting ACL and a runtime distance query. Do not give the extension
    bootstrap credential to either application role.
 5. **Run Phase 3 migration:** the Phase 3 vector-dependent revision checks the
@@ -423,13 +457,11 @@ For generic policy search, the service resolves the user and computes the
 server-authorized audience. Its `as_of` is the server's current UTC timestamp.
 For an explanation tied to a business request, FastAPI must use only the fixed
 Express request-context response above; the browser's request fields are not
-trusted. The proposed authoritative historical date is Express's existing
-`Request.submittedAt`, returned as UTC `submittedAt`. The policy owner must
-approve that date as the effective-policy `as_of` rule; if a different business
-date is required, Express has no such request field today. Until approved,
-request-specific historical retrieval is disabled. Amount is not sent to the
-search unless the owner approves its necessity. SQL applies audience,
-`PUBLISHED`, and `effective_from <= as_of < effective_until` (with a null
+trusted. The effective-policy `as_of` is Express's existing `Request.submittedAt`,
+returned as UTC `submittedAt`, per the approved product baseline. Amount is not
+sent to search unless its need is separately approved. Generic search stays
+disabled until a production audience is approved. SQL applies audience,
+category, `PUBLISHED`, and `effective_from <= as_of < effective_until` (with a null
 `effective_until` treated as unbounded) before exact vector scoring. It then
 applies configured top-k, per-document, and context-byte caps. Never load all
 policy text and filter it in application memory.
@@ -459,15 +491,18 @@ retain final authority.
 
 Proposed FastAPI routes, all future Phase 3 work:
 
-| Route                                                                               | Access and behavior                                                                                            |
-| ----------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `POST /ai/v1/admin/policies`                                                        | Fresh Express session, CSRF/Origin, current `ADMIN`; create one upload/version with a client replay ID.        |
-| `GET /ai/v1/admin/policies` and `GET /ai/v1/admin/policies/{id}/versions/{version}` | `ADMIN` only; include draft/failed status and safe parser output for review.                                   |
-| `POST /ai/v1/admin/policies/{id}/versions/{version}/publish`                        | `ADMIN`; version precondition, effective interval check, transaction and append-only policy admin event.       |
-| `POST /ai/v1/admin/policies/{id}/versions/{version}/reject`                         | `ADMIN`; reject only an unpublished version with an expected version; append an event in the same transaction. |
-| `POST /ai/v1/admin/policies/{id}/versions/{version}/withdraw`                       | `ADMIN`; conditional transition and audit event.                                                               |
-| `GET /ai/v1/policies/search`                                                        | Authenticated role; only currently published versions in that role's approved server-derived audience.         |
-| `POST /ai/v1/requests/{requestId}/policy-explanation`                               | Fresh session plus future Express request-context authorization; returns advisory explanation/citations only.  |
+| Route                                                                                     | Access and behavior                                                                                            |
+| ----------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `POST /ai/v1/admin/policies`                                                              | Fresh Express session, CSRF/Origin, current `ADMIN`; create one upload/version with a client replay ID.        |
+| `GET /ai/v1/admin/policies` and `GET /ai/v1/admin/policies/{id}/versions/{version}`       | `ADMIN` only; include draft/failed status and safe parser output for review.                                   |
+| `POST /ai/v1/admin/policies/{id}/versions/{version}/publish`                              | `ADMIN`; version precondition, effective interval check, transaction and append-only policy admin event.       |
+| `POST /ai/v1/admin/policies/{id}/versions/{version}/reject`                               | `ADMIN`; reject only an unpublished version with an expected version; append an event in the same transaction. |
+| `POST /ai/v1/admin/policies/{id}/versions/{version}/withdraw`                             | `ADMIN`; conditional transition and audit event.                                                               |
+| `PUT /ai/v1/admin/policies/{id}/versions/{version}/categories`                            | `ADMIN`; exact category strings and authoritative selection, with expected version and audit event.            |
+| `GET /ai/v1/admin/policy-conflicts` and `POST /ai/v1/admin/policy-conflicts/{id}/resolve` | `ADMIN`; inspect and resolve explicit category conflicts with rationale, version precondition and audit event. |
+| `POST /ai/v1/admin/policies/{id}/archive` and controlled deletion operation               | `ADMIN`; archive excludes new retrieval; deletion checks legal hold and retention gates.                       |
+| `GET /ai/v1/policies/search`                                                              | Disabled until a production audience is approved; then only current authorized published versions.             |
+| `POST /ai/v1/requests/{requestId}/policy-explanation`                                     | Fresh session plus future Express request-context authorization; returns advisory explanation/citations only.  |
 
 The API list is not permission to build a generic file, SQL or proxy endpoint.
 Use bounded schemas, request IDs for replay, `If-Match`/expected version for
@@ -500,15 +535,15 @@ approval action on the user's behalf.
 
 ## Owner approvals and implementation gates
 
-| Decision required                                                                                                                                                                                        | Responsible owner                                | Implementation gate                                                                                        | Consequence if unresolved                                                                                         |
-| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| Name policy owner/reviewer; approve source authority, version correction, publication, withdrawal, effective-date, and conflict rules                                                                    | Project/product owner and named policy owner     | Before Task 1 contracts are signed off or any upload is accepted                                           | Task 1 sign-off and all policy uploads remain blocked.                                                            |
-| Approve global audience, role visibility, current versus historical approver access, closed-request behavior, and whether amount is needed in search                                                     | Project/security owner and policy owner          | Before policy search or request-specific context is enabled                                                | Policy search and request-specific context remain disabled; amount is omitted.                                    |
-| Approve `submittedAt` (or another authoritative business date) as request-policy `as_of`; approve classification, privacy basis, storage encryption, source/evidence retention, deletion, and legal hold | Project owner; privacy/legal input as applicable | Before production policy data or request-answer evidence is stored                                         | Request-specific historical retrieval and production policy/evidence storage remain disabled.                     |
-| Approve parser library/license, file profile, upload/page/decompression/output limits, and spool isolation protocol                                                                                      | Project/engineering owner and security reviewer  | Before the parser worker accepts uploads                                                                   | The parser worker does not accept files.                                                                          |
-| Approve PG17 image digest/platform, extension version, DBA bootstrap, restored-copy/collation checks, and non-destructive rollback procedure                                                             | Project/database/platform owner                  | Before pgvector CI or Compose migration rollout                                                            | pgvector CI and Compose migration rollout remain blocked; the existing volume is not switched.                    |
-| Approve the synthetic Phase 3 profile mechanics; separately select any production model/provider, dimension, metric, region, data terms, fallback, and enforceable budget                                | Project owner with platform/security input       | Synthetic profile before Task 7 tests; production selections before any live call or real policy ingestion | Task 7 synthetic embedding tests wait for profile approval; live calls and real policy ingestion remain disabled. |
-| Assign evaluation dataset/label ownership, locked split, citation/retrieval criteria, latency/cost measures, and numeric release thresholds                                                              | Policy/evaluation owner and project owner        | Before production retrieval or quality claims                                                              | Evaluation release gates and production quality claims remain blocked.                                            |
+| Decision required                                                                                                   | Responsible owner                                                             | Implementation gate                                          | Consequence if unresolved                                                                                                   |
+| ------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- |
+| Name the policy owner/reviewer and identify authoritative sources and conflict evidence                             | Project owner names the policy owner; policy owner supplies source governance | Before accepting any non-synthetic upload                    | Synthetic implementation may proceed; real policy upload/publication stays disabled.                                        |
+| Define production audience beyond the exact request-history authorization contract; decide whether amount is needed | Project/security owner and policy owner                                       | Before generic search or adding amount to context            | Generic search stays disabled and amount remains omitted.                                                                   |
+| Approve classification, privacy basis, storage encryption, evidence/source retention, deletion and legal hold       | Project owner; privacy/legal input as applicable                              | Before storing production policy data or answer evidence     | Production data/evidence storage stays disabled.                                                                            |
+| Approve parser libraries/licenses and operational file/resource limits                                              | Project/engineering owner and security reviewer                               | Before accepting real uploads                                | Synthetic parser tests may proceed; real upload remains disabled.                                                           |
+| Approve PG17 image digest/platform, DBA bootstrap, backup/restore, collation/index checks and rollback              | Project/database/platform owner and DBA                                       | Before pgvector CI/Compose rollout or existing-volume change | Isolated tests may proceed; rollout and volume change remain blocked.                                                       |
+| Production provider/model, dimension, metric, region, data terms, fallback and enforceable budget                   | Project owner with platform/security input                                    | Before any live call or real policy processing               | Provider-free synthetic implementation only. The synthetic 8D cosine profile is already the approved Phase 3 test mechanic. |
+| Assign evaluation dataset/label ownership, locked split, and numeric release thresholds                             | Project/evaluation owner; policy owner labels policy outcomes                 | Before production retrieval or quality claims                | Mechanical synthetic results only; production quality release remains blocked.                                              |
 
 ## External compatibility references
 
