@@ -8,16 +8,19 @@ stub and synthetic-only corpus throughout this phase. No live LLM or embedding
 provider, production policy source, OCR, Risk Agent, Audit Agent, automatic
 approval/rejection, or public-schema business-table change is included.
 
-**Pre-existing blocker before database-backed Phase 3 work:** FastAPI's Phase 2
-repository factory requires `AI_DATABASE_URL`, but the current Compose AI service
-and `apps/ai-service/.env.example` do not configure it. Resolve this as a
-separate, owner-approved Phase 2 runtime correction with a least-privilege AI
-role. Do not make Phase 3 migrations or routes depend on the API/Prisma
-credential. Phase 3 planning does not change that implementation.
+**Current baseline:** Phase 2 runtime DSN wiring and schema-scoped migration
+privileges are merged in `afea49e4a87a05255c4724dd82504bde43788e68`. Compose
+mounts separate runtime and migration DSNs, FastAPI uses the restricted runtime
+role, and Alembic requires an administrator-provisioned `ai` schema. The
+correction does not provision local database roles/schema or create ignored DSN
+files. Those deployment prerequisites remain pending; the local Compose DSN
+files were absent when reviewed. No AI service may fall back to Prisma/API
+credentials or the public schema.
 
-Implementation order follows the dependencies below. Tasks 1 and 2 decisions
-must be accepted before code. Parser isolation and schema/CI work can then
-proceed in parallel. A task has its own commit; do not combine a failed task
+Implementation order follows the dependency graph below. Task 1 decisions and
+Task 2's disposable database baseline are gates. Once they pass, parser
+isolation and schema work can proceed in parallel; chunking precedes final admin
+review/publication. A task has its own commit; do not combine a failed task
 with its dependents.
 
 ## Task 1 — Policy governance, scope and API contracts
@@ -29,26 +32,37 @@ administrator contracts before accepting any document.
 record; API contract types under `apps/ai-service/app/policies/`; test fixture
 label schema. No core Prisma schema changes.
 
-**Dependencies:** Project owner and designated policy owner decisions; separate
-Phase 2 `AI_DATABASE_URL` prerequisite identified above.
+**Dependencies:** Project owner and designated policy owner decisions. Phase 2
+runtime wiring is implemented; actual database role/schema/DSN provisioning is
+a deployment gate before any database-backed operation.
 
 **Implementation details:** Define accepted PDF/text profile, upload limits,
 policy owner/reviewer, audience model, effective date and conflict rules,
 publication/withdrawal authority, source-of-truth hierarchy, review and
 correction process, retention/deletion/legal hold, synthetic-only flag, citation
-response, and which request roles may see published text. The repository has no
+response, and which request roles may see published text. Define the fixed
+Express request-context contract before Task 8: `POST
+/internal/v1/requests/policy-context` on the private TLS listener; body only
+`requestId`; forward the original cookie, exact Origin, CSRF token, correlation
+ID and fixed service-auth headers. Express returns the allowlisted request
+projection, `submittedAt`, request version/status and a `validUntil` no more
+than 30 seconds away after its own current authorization. Decide current versus
+historical approver access and closed-request behavior. The repository has no
 tenant/department attributes; do not imply that role filters provide tenant
-isolation. Approver explanations require a fixed Express request-context
-authorization contract.
+isolation.
 
 **Security requirements:** No upload, search, or document parse starts until an
 admin role, document audience, and data handling contract is explicit. No real
 documents in dev, tests, fixtures, or CI.
 
 **Acceptance criteria:** Typed route/payload examples distinguish document,
-immutable version, processing state, audience, publication interval, and
-citation. Owner decisions and unapproved settings are explicit. A forged or
-browser-selected actor/scope cannot change authorization.
+immutable version, processing-run state, audience, publication interval,
+request-context identity, `as_of` policy date and citation evidence. The
+proposed initial request-context rule is owner/admin/current pending assigned
+approver only; historical approvers and closed requests are denied. Mark that
+rule and use of `submittedAt` as owner approvals, not accepted decisions, until
+signed off. A forged or browser-selected actor/scope cannot change
+authorization.
 
 **Required tests:** Schema validation for size/media/audience/date/version
 fields; API contract tests for role-specific routes and unknown fields.
@@ -65,38 +79,69 @@ non-superuser AI migration/runtime roles.
 AI database provisioning/runbook docs, `apps/ai-service/alembic/` migration
 preflight tests, disposable migration test harness.
 
-**Dependencies:** Task 1; full image digest and rollout approval from project/
-platform owner; resolve the separate Phase 2 runtime DSN/role blocker before
-running app migrations.
+**Dependencies:** Task 1; project/database owner approval of image digest and
+platform. The Phase 2 DSN wiring is already merged. Actual runtime/migrator role,
+`ai` schema ownership, and secret-file provisioning must be completed
+additively before a database-backed Compose smoke test.
 
-**Implementation details:** Candidate image is
-`pgvector/pgvector:1.0.0-pg17-bookworm`; record the verified full OCI digest,
-platform, extension version and base PG minor before implementation. Test same
-PostgreSQL major 17 image conversion on a disposable copy and backup/restore.
-Fresh CI databases follow guarded Alembic baseline -> privileged one-time
-extension bootstrap into `ai` -> Alembic vector migration. The extension
-bootstrap is a deployment/DBA operation because pgvector is not marked trusted;
-Alembic must only verify it, never install/upgrade/drop it. Keep PostgreSQL 17
-and the existing named Compose volume; never `down -v`, reset, or recreate a
-database to test an upgrade.
+**Implementation details:** Use
+`pgvector/pgvector:1.0.0-pg17-bookworm@sha256:<reviewed-digest>`. Pin a full OCI
+digest and explicit platform; CI currently runs `linux/amd64`, while the
+supported local/production platform requires owner approval. Record digest,
+platform, PG server minor, and `vector` extension version. Do not switch the
+existing named volume directly. First rehearse on a disposable restored copy,
+including database/collation version inventory, dependent-index inspection,
+index rebuild if needed, backup/restore, and business regression checks.
 
-**Security requirements:** Preserve the first raw SQL identity guard for every
-AI integration/migration connection (`aegiscore_ai_test`). Use separate DBA,
-migration, and restricted runtime identities. Migration role has AI-schema DDL
-only and no superuser or public business access. Runtime role gets only required
-AI CRUD/execute privileges; no database create, public table access, extension
-ownership, provider secret, or Prisma credential.
+The `ai-migrate` Compose service automatically runs `alembic upgrade head` when
+the DB is healthy. Therefore the safe local order is: start only `db`; verify
+backup and database identity; provision the two roles, schema owner, and ignored
+DSN files; run the Phase 2 baseline explicitly with
+`docker compose run --rm ai-migrate alembic upgrade 20261227_0002`; have a DBA
+install/verify `vector` in `ai`; then run `docker compose run --rm ai-migrate`
+for `upgrade head`. Only then start the rest of the stack. The Phase 2 baseline
+does not check for pgvector. The Phase 3 revision that first requires vector
+objects performs the extension location/version check before creating those
+objects. Alembic is non-superuser, owns only the pre-provisioned `ai` schema,
+and never installs, upgrades, or drops pgvector. The DBA bootstrap credential
+is never mounted into `ai-migrate` or FastAPI.
 
-**Acceptance criteria:** CI pin includes the reviewed full image digest; exact
-PostgreSQL and `vector` versions are asserted. Fresh and repeat migration,
-prior-revision upgrade, dump/restore, and public-object inventory all pass on
-disposable databases. Wrong database name fails before setup SQL. Existing
-Compose volume ID is unchanged in rollout rehearsal.
+CI uses a disposable PostgreSQL 17 service and database exactly named
+`aegiscore_ai_test`. After the first SQL identity guard accepts that name, the
+fixture creates the non-superuser test roles and administrator-provisions `ai`
+owned by the migrator. CI then runs the Phase 2 baseline as migrator with
+`alembic upgrade 20261227_0002`; a separately guarded CI DBA connection installs
+and verifies pgvector in `ai` and applies the function ACL; the Phase 3 revision
+checks the extension and CI runs `alembic upgrade head` as migrator; CI repeats
+`upgrade head` and verifies results. Extension verification is not part of the
+Phase 2 baseline. Keep the existing API job on its separate `aegiscore_test`
+database and test guard.
 
-**Required tests:** Database identity guard; privileged bootstrap install and
-schema/version check; migration role cannot install extension or access public
-tables; runtime role cannot DDL or access `ai.alembic_version`; pgvector query
-smoke test; fresh/repeat/upgrade/restore integration tests.
+**Security requirements:** Each database-backed test/migration/bootstrap path
+checks `SELECT current_database()` before any mutation; the AI integration
+database must be exactly `aegiscore_ai_test`. Use separate DBA, migration, and
+runtime identities. The migration role has `CONNECT` and schema-local
+`USAGE, CREATE` only; no database-wide `CREATE`, superuser, role administration,
+or `public` access. Preserve Phase 2 runtime grants and add only the explicit
+Task 3 policy-object grants. Runtime receives no extension ownership, provider
+secret, or Prisma credential.
+
+**Acceptance criteria:** Image digest/platform, PG version, and extension
+version are asserted. Fresh baseline/bootstrap/head, repeat upgrade,
+prior-revision upgrade, dump/restore, privilege inventory, and unchanged
+`public` object inventory pass only on disposable databases. Wrong DB identity
+fails before setup SQL. The rollout rehearsal records and preserves the
+existing Compose volume identity; no existing volume is reset or replaced.
+Rollback is a documented non-destructive restore/forward-recovery procedure,
+including collation/index handling; routine rollback never drops extension or
+policy data.
+
+**Required tests:** First-operation identity guard on fixture, migrator, and
+DBA bootstrap connections; extension install/version/schema check; migration
+role cannot install/update/drop extension or access/mutate `public`; runtime
+positive and negative privilege matrix; vector query smoke; fresh/repeat/
+prior-revision/restore integration tests; image platform and extension
+inventory checks.
 
 **Suggested commit:** `build(db): add pinned PostgreSQL 17 pgvector test baseline`
 
@@ -111,31 +156,57 @@ history under `ai`.
 `app/db/` grants; `tests/unit/` and `tests/integration/` migration/repository
 tests.
 
-**Dependencies:** Tasks 1–2 and verified Phase 2 runtime-role provisioning.
+**Dependencies:** Tasks 1–2 and a verified disposable runtime/migration role
+fixture. Local Compose role/schema/DSN provisioning is a separate deployment
+precondition, not a code prerequisite to unit tests.
 
-**Implementation details:** Encode immutable source versions and hashes,
-publication/effective interval, parser and chunker versions, idempotent
-processing keys/leases, stable chunk IDs, model-profile metadata and exact
-embedding provenance. Store only a vector after exact extension/profile
-preflight. Start with exact distance scans; defer HNSW until an approved profile
-and measured corpus size justify a profile-specific index. Add a separate
-append-only `ai.policy_admin_event`; do not overload role-specific Prisma
-`AdminAuditEvent` or AI run audit.
+**Implementation details:** Encode the version and processing-run state
+machines separately; store immutable source versions/hashes, publication and
+effective interval, parser/chunker versions, idempotent per-stage keys,
+attempt/lease/fencing, stable chunk IDs, model-profile metadata and exact
+embedding provenance. Use UUID IDs (no sequences). The only Phase 3 vector is
+the Task 2 `synthetic-v1` `vector(8)` profile; dimension is enforced by the
+column typmod and profile-row constraint, not a cross-table CHECK. Add a
+separate append-only `ai.policy_admin_event`; do not overload Prisma
+`AdminAuditEvent` or AI operational audit.
+
+Define exact runtime grants in the migration: preserve existing Phase 2
+conversation grants; add `CONNECT` and `USAGE` on `ai`; `SELECT, INSERT` on
+policy document/version, processing run, chunk, chunk embedding, answer evidence,
+and admin event; `SELECT` only on embedding profile; `UPDATE` only on version
+status/effective/review/publish/withdraw timestamps and processing status/
+attempt/lease/fencing/timestamps/safe failure code. Do not grant table-level
+UPDATE, DELETE, or TRUNCATE. `policy_admin_event` remains append-only by both
+privileges and trigger. The exact-scan `<->` operator invokes
+`ai.l2_distance(ai.vector, ai.vector)`: the DBA bootstrap revokes default
+`PUBLIC` execution from pgvector functions in `ai`, then grants the runtime
+role `EXECUTE` only on that exact function. Verify the vector query succeeds
+and unrelated vector functions remain unavailable. Do not grant `EXECUTE` on
+all schema functions. Set default privileges for
+`aegiscore_ai_migrator` to revoke `PUBLIC` execution on subsequently created
+functions. Sequences and additional callable functions need exact grants plus
+allow/deny tests in the same task.
+Alembic/migration identity owns DDL; runtime does not own tables and cannot
+read `ai.alembic_version`.
 
 **Security requirements:** AI schema only; no Prisma/public writes. Protect
 immutable content with constraints/triggers and conditional state changes.
 Published and effective-date filtering is server-side. Every admin audit event
 uses Express-resolved actor ID and contains metadata/hash, not document text.
 
-**Acceptance criteria:** Legal version transitions and unique constraints are
-database-enforced; published source/chunks cannot be edited; overlap check is
-serialized; withdrawn versions disappear from new retrieval but remain
-traceable; no operation can transition or query outside its authorized scope.
+**Acceptance criteria:** Separate legal version/run transitions and unique
+constraints are database-enforced. Retryable processing failures do not change
+the immutable source; lease recovery fences stale results. Published source and
+chunks cannot be edited. Effective-interval overlap is serialized. Withdrawn
+versions disappear from new retrieval but exact evidence remains traceable.
+Runtime privileges match the documented per-table/per-column matrix, and no
+new grant reaches `public`, Prisma models, or `ai.alembic_version`.
 
-**Required tests:** Migration object inventory; transition allow/deny matrix;
-two concurrent publish attempts; idempotent version/run creation; immutable
-content update rejection; runtime/migration privilege checks; retention-safe
-withdrawal and citation lookup.
+**Required tests:** Migration object inventory; version/run transition
+allow/deny matrices; stale-fence rejection and crash recovery; idempotent
+version/run creation; immutable source/chunk update rejection; two concurrent
+publication attempts; runtime positive grants and negative DDL/public/
+Alembic/audit mutation tests; retention-safe withdrawal and citation lookup.
 
 **Suggested commit:** `feat(ai): persist versioned policy documents and evidence`
 
@@ -148,16 +219,31 @@ database credentials to hostile document parsers.
 entrypoint; bounded task/result schemas under `app/policies/parser.py`;
 Compose worker service and spool mounts; parser unit/security tests.
 
-**Dependencies:** Task 1 file contract. Can be implemented in parallel with
-Tasks 2–3 after the parser input/output schema is approved.
+**Dependencies:** Task 1 parser input/output contract and Task 2's Compose
+network/image baseline. It can proceed in parallel with Task 3 after those
+interfaces are accepted.
 
 **Implementation details:** Accept only PDF and UTF-8 text. Use fixed local
 parsers; no OCR, external fetch, embedded file extraction, script execution,
-shell arguments from content, or generic converter plugin. Run a non-root,
-read-only container with no network, no DB/provider/service secrets, bounded
-tmpfs, CPU/memory/pids/time, read-only input spool, write-only result spool and
-fixed worker concurrency. Validate source digest and strict result JSON in
-FastAPI.
+shell arguments from content, or generic converter plugin. Run a separate
+non-root, read-only container with no network, no DB/provider/service secrets,
+bounded tmpfs, CPU/memory/pids/time and concurrency one. The database processing
+run owns the lease; the file spool never claims work. FastAPI writes a
+fixed-schema manifest with opaque run/version IDs, source digest, parser
+version, stage and fencing token. Use separate named input/output spool mounts:
+worker input is read-only, worker output is writable, API output is read-only.
+Only one job may exist in worker-accessible spool storage: queued work stays in
+the database; terminal-job files are removed before staging the next job; a
+crash leaves only its unresolved run in the spool and blocks other work until
+recovery or terminal cleanup. Opaque UUIDs correlate files but are not the sole
+cross-job isolation control. Use fixed basenames, UUID run directories,
+traverse-only parent permissions, no-follow/exclusive file opens, regular-file
+checks and resolved-parent checks;
+do not accept paths from a document or API caller. FastAPI verifies run ID,
+version, digest, parser version and current fence before accepting output. It
+cleans stale files only after checking the database lease/status. On crash,
+rebuild input from the immutable database source and retry the same stage key
+with a new fence; stale worker output is rejected.
 
 **Security requirements:** MIME is not trusted; verify signature and decoder.
 Set configurable but conservative byte, page, decompression, text/output and
@@ -165,9 +251,12 @@ wall-clock ceilings. Reject encrypted/unsupported PDFs, malformed inputs, and
 oversized results. Do not log raw document text or upload bytes.
 
 **Acceptance criteria:** The worker cannot reach network, database, Express,
-provider, host files or Docker socket. A malicious PDF cannot exceed declared
-resource limits or produce executable HTML/commands. Output preserves page and
-section evidence boundaries and is accepted only for its exact digest/version.
+provider, host files or Docker socket. Queued tasks are absent from spool
+storage; terminal files are removed before another run, while a crash blocks
+new work until its single unresolved run is recovered or cleaned. A malicious PDF cannot
+exceed declared resource limits or produce executable HTML/commands. Output
+preserves page and section evidence boundaries and is accepted only for its
+exact digest/version/tool/fence.
 
 **Required tests:** Synthetic valid PDF/TXT; invalid magic/MIME mismatch;
 encrypted, malformed, oversized, decompression-bomb-like and hostile-link/PDF
@@ -176,77 +265,86 @@ recovery; output schema/hash mismatch.
 
 **Suggested commit:** `feat(ai): isolate policy document parsing`
 
-## Task 5 — Admin policy APIs, replay and audit workflow
+## Task 5 — Deterministic section parsing, chunking and ingestion idempotency
 
-**Goal:** Let only current administrators create, inspect, publish and withdraw
-policy versions through a narrow, replay-safe API.
+**Goal:** Turn exact parser output into stable, reviewable, source-linked chunks
+before any final administrator review or publication.
+
+**Expected files/modules:** `apps/ai-service/app/policies/chunking.py`,
+repository methods, parser integration tests, and policy draft/review response
+models.
+
+**Dependencies:** Tasks 3 and 4.
+
+**Implementation details:** Normalize line endings and Unicode with a versioned
+normalizer. Preserve source page and heading paths; split only at safe section
+and bounded-size boundaries. Persist chunker version, source text hash, ordinal,
+page range, section path and exact source mapping. Key processing by immutable
+source/version and parser/normalizer/chunker revision; duplicate jobs return the
+same completed result. Empty or unmapped text cannot enter review or publish.
+
+**Security requirements:** Bound bytes, characters/tokens, number of chunks,
+metadata depth and total database writes. Do not turn document links, macros,
+HTML, or extracted instructions into executable actions. Keep prompt-injection
+text labelled untrusted and attached to exact evidence spans.
+
+**Acceptance criteria:** Reprocessing the same source and tool versions yields
+the same ordered chunk hashes and citations. A changed parser/chunker version
+creates a new immutable processing result/version; it cannot mutate published
+content. Every chunk maps to an exact version, source digest, page/section and
+text hash. The admin review API cannot publish until these mappings are complete.
+
+**Required tests:** Deterministic output, boundaries, duplicate/restart, stale
+fence, page/heading preservation, normalization, Unicode, oversized corpus,
+empty text rejection, exact source mapping and cross-version isolation.
+
+**Suggested commit:** `feat(ai): add reproducible policy chunking`
+
+## Task 6 — Admin policy APIs, replay and audit workflow
+
+**Goal:** Let only current administrators upload and inspect drafts, then
+review and publish complete source-mapped versions through a narrow, replay-safe
+API.
 
 **Expected files/modules:** `apps/ai-service/app/policies/api_models.py`, router
-and service; `app/main.py`; `app/auth/express_client.py` only for a fixed
-request-context operation if needed; Express `session-resolver.ts` for the
-fixed request-context authorization operation; corresponding API/AI tests.
+and service; `app/main.py`; admin UI service contract; AI/API tests. The fixed
+request-context Express operation is not part of this task; Task 8 implements
+it from the Task 1 approved contract.
 
-**Dependencies:** Tasks 1, 3, and 4. The Express request-context operation must
-be specified before approver-specific RAG; policy admin CRUD itself only needs
-the existing fresh session resolver's current `ADMIN` role.
+**Dependencies:** Tasks 1, 3, 4 and 5. The existing Express session resolver is
+sufficient for admin operations; request-specific explanation is still gated
+on Task 8's separate Express operation.
 
-**Implementation details:** Require a client request ID for upload and
-publication mutations; bind replay fingerprints to exact version/hash/operation.
-Use expected-version/ETag for state changes. Reject caller-supplied actor,
-owner, audience, parser state, content hash, and effective status. Stream upload
-to quarantine without loading unbounded bodies into memory. Write `policy_admin_event`
-in the same DB transaction as publish/withdraw status.
+**Implementation details:** Require a client request ID for upload and every
+state-changing operation; bind replay fingerprints to exact version/hash/
+operation. Use expected-version/ETag for review, publish, reject and withdraw.
+Reject caller-supplied actor, owner, audience, parser state, content hash, or
+effective status. Stream upload into quarantine without unbounded body buffering.
+Permit draft inspection after parse/chunk mapping. Final review/publication
+accepts only an exact `REVIEW_REQUIRED` version whose complete chunks have been
+shown to the admin. Write `policy_admin_event` in the same transaction as each
+admin state change. Published versions are searchable only after Task 7 has a
+matching successful embedding run.
 
 **Security requirements:** Re-resolve cookie/Origin/CSRF for every mutation;
 require active `ADMIN` from Express on each call. Admin role revocation takes
 effect on the next request. Use no-store, sanitized errors, fixed route set,
 rate limits and log redaction. Ordinary roles never see draft/failed/unpublished
-text.
+text. Express-provided identity is the sole audit actor.
 
 **Acceptance criteria:** Same operation/client ID/payload replays one result;
-same ID/different payload is conflict; parallel publishes cannot overlap; exact
-actor and version appear in append-only audit; no draft data is returned to a
-non-admin; no browser-provided scope can broaden visibility.
+same ID/different payload conflicts; parallel publication cannot overlap;
+review and publish refer to the exact source digest/chunk hashes/version; actor
+and version appear in append-only audit; no draft data is returned to a
+non-admin; no browser-provided scope broadens visibility. Rejected versions
+cannot be published and withdrawn versions cannot be restored in place.
 
 **Required tests:** Missing/expired/revoked session, invalid CSRF/Origin,
-non-admin, forged identity/scope, role removed between upload and publish,
-replay/mismatch/concurrency, audit atomicity, cross-user/admin data access.
+non-admin, forged identity/scope, role removal between upload and publish,
+replay/mismatch/concurrency, publication-before-chunk rejection, audit
+atomicity, cross-user/admin data access, and withdrawal visibility.
 
 **Suggested commit:** `feat(ai): add audited admin policy lifecycle API`
-
-## Task 6 — Deterministic section parsing, chunking and ingestion idempotency
-
-**Goal:** Turn approved parser output into stable, reviewable, source-linked
-chunks and processing records.
-
-**Expected files/modules:** `apps/ai-service/app/policies/chunking.py`,
-repository methods, parser integration tests, policy version review response
-models.
-
-**Dependencies:** Tasks 3–5.
-
-**Implementation details:** Normalize line endings and Unicode with a versioned
-normalizer. Preserve source page and heading paths; split only at safe section
-and bounded size boundaries. Persist chunker version, source text hash, ordinal,
-page range and section path. Key processing by immutable source/version and
-parser/normalizer/chunker revision; duplicate jobs return prior result. Empty or
-unmapped text cannot be published.
-
-**Security requirements:** Bound bytes, characters/tokens, number of chunks,
-metadata depth and total database writes. Do not turn document links, macros,
-HTML, or extracted instructions into executable actions. Ensure prompt-injection
-text remains labelled untrusted and attached to exact evidence offsets.
-
-**Acceptance criteria:** Reprocessing the same source and tool versions yields
-the same ordered chunk hashes and citations. New parser/chunker version creates
-a new processing result rather than mutating a published version. Every chunk
-maps to a version, page/section and source hash.
-
-**Required tests:** Deterministic output, boundary cases, duplicate/restart,
-page/heading preservation, normalization, Unicode and oversized corpus, empty
-text rejection, cross-version isolation.
-
-**Suggested commit:** `feat(ai): add reproducible policy chunking`
 
 ## Task 7 — Embedding interface and filtered pgvector retrieval
 
@@ -256,17 +354,19 @@ synthetic vectors only and enforce policy access filters before ranking.
 **Expected files/modules:** `apps/ai-service/app/policies/embeddings.py`,
 `retrieval.py`, profile schemas, repository SQL, tests/evaluation fixtures.
 
-**Dependencies:** Tasks 1–3 and 6. A real embedding model, dimension, metric,
+**Dependencies:** Tasks 1–3, 5 and 6. A real embedding model, dimension, metric,
 region and data-processing contract are not approved and remain disabled.
 
-**Implementation details:** Define an `EmbeddingProvider` protocol and a
-deterministic test-only stub with clearly non-semantic synthetic vectors. Track
-immutable profile/version/dimension/metric and chunk content hash. Query only
-rows whose model profile matches and whose policy is currently published,
-effective and audience-authorized; apply these predicates in SQL before scoring.
-Use pgvector exact distance scan for the bounded synthetic corpus. Keep
-top-k/context limits fixed and server-configured. Do not introduce an external
-embedding call or provider fallback.
+**Implementation details:** Define an `EmbeddingProvider` protocol and one
+deterministic test-only `synthetic-v1` profile: dimension 8, fixed in the SQL
+`vector(8)` typmod, L2 metric, and no runtime profile switching. Track immutable
+profile/version and chunk content hash. Embedding runs begin only for published
+versions; query only rows whose matching embed run succeeded and whose policy
+version is published, effective at the authorized `as_of`, and in the
+server-derived audience. Apply predicates in SQL before exact scoring. Use
+pgvector exact distance scan for the bounded synthetic corpus. Keep top-k,
+per-document and context-byte limits fixed and server-configured. Do not
+introduce an external embedding call or provider fallback.
 
 **Security requirements:** Validate vector dimensions, finiteness, profile and
 content hash. Filter access before returning candidates or evidence IDs. Never
@@ -274,13 +374,17 @@ accept scope, profile, distance metric, or limit from the browser without a
 strict allowlist and server cap. Runtime role cannot read non-AI tables.
 
 **Acceptance criteria:** Wrong profile/dimension/hash fails closed; no
-unpublished, expired, withdrawn or unauthorized chunk is returned; synthetic
-vector ordering is deterministic. Tests make no semantic-quality claim. No
-HNSW index is added until a separate measured optimization decision.
+unpublished, expired, withdrawn, embed-incomplete or unauthorized chunk is
+returned; synthetic vector ordering is deterministic. A bounded top-k response
+does not claim corpus-wide conflict absence or completeness. Tests make no
+semantic-quality claim. No HNSW index is added until a separate measured
+optimization decision.
 
-**Required tests:** Exact query/profile and dimensions; stale embedding hash;
-withdrawal/effective-time filters; audience boundaries; zero unauthorized
-retrieval; top-k and context caps; no public-schema access.
+**Required tests:** Exact query/profile/dimension; invalid/non-finite vector;
+stale embedding hash; incomplete embedding run; withdrawal/effective-time
+filters; audience boundaries; zero unauthorized retrieval; top-k and context
+caps; documented conflicting pair present in the candidate set; no claim that
+an absent conflict was disproven; no public-schema access.
 
 **Suggested commit:** `feat(ai): add policy embeddings and scoped pgvector search`
 
@@ -294,31 +398,48 @@ approval or trusting browser request data.
 tests; UI under `apps/web/src/features/policy/` and request/approval detail
 components; `apps/web/src/services/ai.ts`.
 
-**Dependencies:** Tasks 5 and 7; approved explanation audience/citation policy.
+**Dependencies:** Tasks 1, 6 and 7; approved explanation audience/citation
+policy and request-context decision. The exact Express operation is specified
+in Task 1 and implemented/tested here.
 
-**Implementation details:** For request-specific explanations, require
-`requestId`, resolve it through a fixed Express internal operation with the
-original authenticated cookie/Origin/CSRF and service identity, and check
-owner/current assigned approver/admin access in Express. Return only request
-type/category/reason and other explicitly approved minimum fields. No
-AI-service Prisma access. The Phase 3 stub returns deterministic extractive
-claims or insufficient/conflicting evidence with exact citations. UI cites
+**Implementation details:** Implement the fixed private Express
+`POST /internal/v1/requests/policy-context` operation. Its body contains only
+`requestId`; the AI client forwards the original `__Host-aegiscore` cookie,
+exact Origin, CSRF token, correlation ID and existing service ID/key-ID/
+credential headers over verified internal TLS. Express authenticates and
+authorizes the request, then returns only `requestId`, request version/status,
+UTC `submittedAt`, type, category, reason, optional owner-approved amount, and
+`validUntil <= now + 30 seconds`. FastAPI uses it in memory for one operation,
+never caches or persists the context, and rejects it after expiry. The
+recommended conservative rule is owner/admin/current pending assigned
+approver; historical approvers and closed requests are denied. These are
+explicit owner/security approvals, not accepted decisions. Until approved,
+request-specific explanations remain disabled. No AI-service Prisma access.
+The Phase 3 stub returns deterministic extractive claims or
+insufficient/conflicting-evidence state with exact citations. UI cites
 document/version/section/pages and labels explanation advisory.
 
 **Security requirements:** Validate every claim against exact retrieved chunks;
-each claim has one or more authorized citations. If none or conflict, say so.
+each claim has one or more authorized citations. If evidence is absent, return
+insufficient evidence. If a conflict is detected among retrieved candidates,
+return that state and cite the conflicting candidates.
 Do not provide chain-of-thought, model prompt, broad full-text export, approval
 recommendation, or decision action. Escaping only; no rendered document HTML.
 
 **Acceptance criteria:** A citation resolves to immutable version/hash/page/
-section. Browser cannot forge request details to retrieve a private scope.
-Request visibility is rechecked by Express. Withdrawal is reflected in later
-searches. Existing approval and manual request controls remain unchanged.
+section and a persisted answer-evidence row with exact version/chunk IDs and UTC
+retrieval time. Only current Express-authorized request context is used;
+forged fields/roles, historical approvers, closed requests (until approved),
+and expired context are denied. Withdrawal is reflected in later searches.
+Existing approval and manual request controls remain unchanged.
 
-**Required tests:** Requester/assigned-approver/admin visibility; unauthorized
-request ID; stale/closed request; resolver failure; missing, stale or mismatched
-citations; prompt injection; conflicting policies; no-evidence fallback; UI
-read-only behavior, accessible citations and existing workflow regression.
+**Required tests:** Requester/assigned-approver/admin visibility; current vs
+historical assignment; closed-request behavior; unauthorized request ID; exact
+UTC `submittedAt` and context expiry; resolver auth/timeout/credential failure;
+forged context fields; missing, stale or mismatched citations; persisted
+evidence access/retention; prompt injection; known conflicting pair; no-evidence
+fallback; UI read-only behavior, accessible citations and existing workflow
+regression.
 
 **Suggested commit:** `feat(web): show cited policy explanations to approvers`
 
@@ -331,14 +452,17 @@ and questions without claiming unrun quality results.
 `tests/fixtures/policy-v1/`, security/integration suites, evaluation and
 retention release docs.
 
-**Dependencies:** Tasks 1, 3–8; synthetic labels can be drafted after Task 1.
+**Dependencies:** Tasks 1–8; synthetic labels can be drafted after Task 1 and
+expanded alongside implementation without production data.
 
-**Implementation details:** Use distinct development and locked synthetic
-corpora. Label retrieval relevance, source spans, no-evidence behavior,
-contradictions, effective version, scope, prompt-injection handling and expected
-citation IDs. Record content hash, label version and code commit. Numeric
-quality/latency/cost thresholds remain explicitly pending owner approval; do not
-claim passing quality without running an approved corpus.
+**Implementation details:** The named policy/evaluation owner owns distinct,
+versioned development and locked synthetic corpora. Label retrieval relevance,
+exact source spans, no-evidence behavior, explicit competing pairs, effective
+version, scope, prompt-injection handling and expected citation IDs. Record
+content hash, dataset/label version and code commit. Numeric quality/latency/
+cost thresholds remain pending owner approval; do not claim passing quality
+without running an approved corpus. A bounded top-k test cannot certify that no
+unretrieved conflicting policy exists.
 
 **Security requirements:** No production policies, real personal information,
 credentials, private policy content or de-identified production examples in Git
@@ -364,27 +488,33 @@ all existing API, AI, web, auth, request, approval and audit behavior.
 AI/parser Dockerfiles, `.env.docker.example` or AI env example, DB/backup runbook,
 smoke and migration tests.
 
-**Dependencies:** Tasks 2–9; Phase 2 runtime DSN and least-privilege role
-correction already completed; all owner release decisions resolved for the
-features enabled in this task.
+**Dependencies:** Tasks 2–9; Phase 2 runtime DSN wiring and schema-scoped
+migration correction are merged. Local role/schema/DSN-file provisioning,
+pgvector image/bootstrap approval, and all owner gates for enabled features
+must be complete before the corresponding runtime rollout.
 
-**Implementation details:** CI uses PostgreSQL 17 plus exact pgvector tag and
-full digest, `aegiscore_ai_test`, a first-operation guard and separate role
-checks. Keep existing API DB CI service/test guard. Parser container has no
-network and no secrets. FastAPI remains private; Nginx remains the only public
-web entry. Add readiness only for actual required service edges. In local
-rollout, snapshot and restore-test the current named volume before replacing the
-PostgreSQL image; keep the volume ID and database data intact.
+**Implementation details:** CI uses PostgreSQL 17 pgvector image pinned by full
+OCI digest and explicit `linux/amd64` runner platform, `aegiscore_ai_test`, the
+first-operation guard, and separate extension-bootstrap/migrator/runtime role
+checks. Run baseline `20261227_0002`, guarded CI DBA bootstrap, migration to
+head, and repeat head as separate steps. Keep the existing API DB CI service and
+test guard unchanged. Parser container has no network or secrets. FastAPI
+remains private; Nginx remains the only public web entry. For local rollout,
+start only `db` before DBA bootstrap, verify snapshot/restore and collation/
+index state on a disposable copy, then run `ai-migrate`. Keep the existing
+volume ID and data intact.
 
 **Security requirements:** No CI production credential/provider key. Verify
 secret mounts, extension/bootstrap identity, network membership, port
 publication, log redaction and no direct FastAPI host access. Never use
 `docker compose down -v` or destructive migration on the development database.
 
-**Acceptance criteria:** Full branch CI passes. Compose config and parser image
-build succeed. Fresh/repeat/prior-version/restore migration tests pass. Existing
-database volume is not reset or deleted. API/web and all prior tests pass;
-policy AI remains synthetic-only and no external provider traffic occurs.
+**Acceptance criteria:** Full branch CI passes with separate AI/API/Web results.
+Compose config and parser image build succeed. Fresh baseline/bootstrap/head,
+repeat/prior-version/restore migration tests pass. Existing database volume is
+not reset, removed, or replaced before an approved, rehearsed rollout. API/web
+and all prior workflows pass; policy AI remains synthetic-only and no external
+provider traffic occurs.
 
 **Required tests:** CI AI/API/web jobs; pgvector extension and migration suite;
 parser isolation/network denial; Docker topology/health; audit and security
@@ -392,43 +522,62 @@ tests; dependency/audit and redacted secret scan; `git diff --check`.
 
 **Suggested commit:** `ci(ai): verify policy retrieval and database safety`
 
+## Required approvals and owners
+
+| Decision required                                                                                                                                              | Responsible owner                                   | Implementation gate                                                                                       | Consequence if unresolved                                                                                         |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| Policy owner/reviewer, source authority, correction/version, publication/withdrawal, effective dates, and conflict precedence                                  | Project/product owner and named policy owner        | Before Task 1 sign-off or accepting any policy upload                                                     | Task 1 sign-off and all policy uploads remain blocked.                                                            |
+| Audience, role visibility, current/historical approver access, closed-request behavior, and whether amount is required for search                              | Project/security owner and policy owner             | Before policy retrieval or request-specific context is enabled                                            | Policy retrieval and request-specific context remain disabled; amount is omitted.                                 |
+| `submittedAt` versus another authoritative policy `as_of` date; classification, privacy basis, encryption, source/evidence retention, deletion, and legal hold | Project owner; privacy/legal input where applicable | Before production policy or answer evidence is stored                                                     | Request-specific historical retrieval and production policy/evidence storage remain disabled.                     |
+| Parser library/license, supported file profile, upload/page/decompression/output ceilings, and spool protocol                                                  | Project/engineering owner and security reviewer     | Before upload/parser exposure                                                                             | The parser worker does not accept files.                                                                          |
+| PostgreSQL 17 pgvector digest/platform, extension version, DBA bootstrap, backup/restore, collation/index check, and rollback procedure                        | Project/database/platform owner                     | Before pgvector CI baseline or Compose rollout                                                            | pgvector CI and Compose migration rollout remain blocked; the existing volume is not switched.                    |
+| Synthetic profile mechanics; separately select any production model/provider, dimension, metric, region, data terms, fallback, and enforceable budget          | Project owner with platform/security input          | Synthetic profile before Task 7 tests; production selections before live provider use or real policy data | Task 7 synthetic embedding tests wait for profile approval; live calls and real policy ingestion remain disabled. |
+| Evaluation dataset/label ownership, locked split, citation/retrieval criteria, latency/cost measures, and numeric release thresholds                           | Policy/evaluation owner and project owner           | Before production retrieval or any quality claim                                                          | Evaluation release gates and production quality claims remain blocked.                                            |
+
 ## Dependency order and parallel work
 
 ```text
-Preflight: separately resolve Phase 2 AI_DATABASE_URL / runtime role gap
+Phase 2 DSN/role wiring is merged; provision roles/schema/ignored DSNs before
+any local Compose AI runtime smoke
                          |
-Task 1 governance/contracts + Task 2 pgvector/DB test baseline
+Task 1 governance/contracts + Task 2 pgvector/DB baseline
               |                       |
               +----> Task 3 schema <---+
-Task 1 ----> Task 4 isolated parser (can run in parallel with Task 3)
-Task 3 + Task 4 ----> Task 5 admin lifecycle API
-Task 3 + Task 4 + Task 5 ----> Task 6 deterministic chunking
-Task 6 + approved profile contract ----> Task 7 embedding/retrieval stub
-Task 5 + Task 7 + Express request-context op ----> Task 8 citations/UI
-Task 1 then Tasks 3–8 ----> Task 9 evaluation/security (tests grow per task)
+Task 1 + Task 2 ----> Task 4 isolated parser
+Task 3 + Task 4 ----> Task 5 parser mapping and deterministic chunking
+Task 5 ----> Task 6 admin upload/draft review/final publication API
+Task 2 + Task 3 + Task 6 ----> Task 7 synthetic embedding and filtered retrieval
+Task 1 + Task 6 + Task 7 ----> Task 8 request context, citations and UI
+Tasks 1–8 ----> Task 9 evaluation/security (tests grow per task)
 Tasks 2–9 ----> Task 10 release and full regression verification
 ```
 
-Tasks 3 and 4 are the primary independent implementation tracks after the
-governance and database image decisions. Task 8 must wait for the Express
-request-context authorization contract. Task 7 can test vector mechanics with a
-stub before a model is selected, but real embeddings, production policy
-ingestion, and semantic-quality release cannot proceed without provider/model,
-dimension, region, privacy, budget and evaluation approval.
+Tasks 3 and 4 are the primary independent implementation tracks after Tasks 1
+and 2. Task 5 is a hard prerequisite for Task 6 publication because review must
+show exact chunks and source maps. Task 7 follows publication; only published
+versions with a successful profile-matched embedding run are searchable. Task 8
+uses the exact Task 1 Express request-context contract. A synthetic profile can
+test mechanics, but real embeddings, production policy ingestion, and
+semantic-quality release remain blocked on provider/model, dimension, region,
+privacy, budget and evaluation approval.
 
 ## Release gates
 
-1. The pre-existing Phase 2 AI runtime DSN and role provisioning gap is resolved
-   separately and verified with a database-backed conversation operation.
+1. Phase 2 runtime/migration DSN wiring and schema-scoped Alembic privileges
+   are present; for local deployment, an administrator additively provisions
+   roles, `ai` ownership and ignored DSN files, followed by a database-backed
+   conversation smoke test. Never use the Prisma role as a substitute.
 2. Policy owner, audience, source precedence, review/publication, retention,
    deletion and legal-hold rules are approved before any non-synthetic upload.
-3. Full pgvector image digest and extension version are pinned. Privileged
-   bootstrap is separate from Alembic/runtime identities. Fresh, repeated,
-   upgrade and restore rehearsal pass on disposable databases.
+3. Full pgvector OCI digest and target platform are pinned. Privileged DBA
+   bootstrap is separate from Alembic/runtime identities. Baseline/bootstrap/
+   head, repeated, prior-version, restore and collation/index rehearsals pass on
+   disposable databases; full Compose startup cannot race the bootstrap.
 4. Parser isolation, limits, prompt-injection handling and no-network/secret
    absence are tested before enabling uploads.
-5. All retrieval is prefiltered by authorized audience, publication state and
-   effective time; no unsupported explanation claim has zero tolerance.
+5. Retrieval is prefiltered by authorized audience, publication state, profile,
+   embedding completion and approved effective time. No unsupported claim is
+   returned; top-k results never claim to prove absence of conflicts.
 6. A real provider remains disabled until provider/model/dimension, region,
    data processing terms, training/retention, fallback, budget enforcement and
    owner-approved numeric evaluation gates are documented.
