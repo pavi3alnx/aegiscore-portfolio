@@ -21,7 +21,13 @@ export async function submitRequest(
     .digest("hex");
   return db.$transaction(async (tx) => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(73103, 1)`;
-    await activeRole(tx, actorId, "REQUESTER");
+    if (
+      !(await tx.user.findFirst({
+        where: { id: actorId, isActive: true },
+        select: { id: true },
+      }))
+    )
+      throw new ApiError(401, "UNAUTHENTICATED", "Session is not valid");
     if (key) {
       const receipt = await tx.submissionReceipt.findUnique({
         where: { requesterId_key: { requesterId: actorId, key } },
@@ -37,6 +43,7 @@ export async function submitRequest(
         return { request, version: Number(request.version) };
       }
     }
+    await activeRole(tx, actorId, "REQUESTER");
     const eligible = await tx.user.findMany({
       where: {
         isActive: true,

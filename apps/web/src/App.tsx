@@ -13,6 +13,7 @@ import { AdminUsersPage } from "./features/admin/AdminUsersPage";
 import { AdminAuditPage } from "./features/admin/AdminAuditPage";
 import { AdminRequestsPage } from "./features/admin/AdminRequestsPage";
 import { AdminRequestDetailsPage } from "./features/admin/AdminRequestDetailsPage";
+import { AIConversationPage } from "./features/ai-conversations/AIConversationPage";
 function Home() {
   const { user } = useAuth();
   return <Navigate replace to={user ? homeFor(user) : "/login"} />;
@@ -44,6 +45,8 @@ export function App() {
                 element={
                   r.path === "/requests/new" ? (
                     <NewRequestPage />
+                  ) : r.path === "/requests/assistant" ? (
+                    <AIConversationPage />
                   ) : r.path === "/dashboard/admin" ? (
                     <AdminDashboardPage />
                   ) : r.path === "/admin/users" ? (
@@ -62,6 +65,10 @@ export function App() {
             </Route>
           ))}
           <Route element={<ProtectedRoute roles={["REQUESTER"]} />}>
+            <Route
+              path="/requests/assistant/:conversationId"
+              element={<AIConversationPage />}
+            />
             <Route
               path="/dashboard/requester"
               element={<Navigate replace to="/requests" />}

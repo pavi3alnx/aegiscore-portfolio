@@ -1,15 +1,24 @@
 """Health, readiness, and route-surface tests."""
 
+import os
+
 import httpx
 import pytest
+from fastapi import FastAPI
 
-from app.main import create_app
 from app.settings import Settings
+
+
+def _create_test_app() -> FastAPI:
+    os.environ.setdefault("AI_PROVIDER", "stub")
+    from app.main import create_app
+
+    return create_app(Settings(provider="stub"))
 
 
 @pytest.mark.asyncio
 async def test_health_and_readiness_are_content_free() -> None:
-    transport = httpx.ASGITransport(app=create_app(Settings(provider="stub")))
+    transport = httpx.ASGITransport(app=_create_test_app())
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         health = await client.get("/healthz")
         ready = await client.get("/readyz")
@@ -23,11 +32,21 @@ async def test_health_and_readiness_are_content_free() -> None:
 
 
 @pytest.mark.asyncio
-async def test_only_health_and_readiness_routes_are_exposed() -> None:
-    app = create_app(Settings(provider="stub"))
+async def test_health_routes_and_authenticated_ai_routes_are_exposed() -> None:
+    app = _create_test_app()
     paths = {route.path for route in app.routes if hasattr(route, "path")}
 
-    assert paths == {"/healthz", "/readyz"}
+    assert {
+        "/healthz",
+        "/readyz",
+        "/ai/v1/conversations",
+        "/ai/v1/conversations/{conversation_id}",
+        "/ai/v1/conversations/{conversation_id}/draft",
+        "/ai/v1/conversations/{conversation_id}/messages",
+        "/ai/v1/conversations/{conversation_id}/confirm",
+        "/ai/v1/conversations/{conversation_id}/cancel",
+        "/ai/v1/conversations/{conversation_id}/runs/{run_id}",
+    } == paths
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -37,8 +56,28 @@ async def test_only_health_and_readiness_routes_are_exposed() -> None:
 
 
 @pytest.mark.asyncio
+async def test_forged_identity_headers_do_not_authenticate_ai_request() -> None:
+    app = _create_test_app()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post(
+            "/ai/v1/conversations",
+            headers={
+                "Origin": "https://portfolio.example",
+                "X-CSRF-Token": "c" * 43,
+                "X-Aegis-User-ID": "00000000-0000-4000-8000-000000000000",
+                "X-Aegis-User-Roles": "REQUESTER",
+            },
+            json={"clientRequestId": "00000000-0000-4000-8000-000000000001"},
+        )
+
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "UNAUTHENTICATED"
+
+
+@pytest.mark.asyncio
 async def test_unhandled_errors_return_sanitized_response() -> None:
-    app = create_app(Settings(provider="stub"))
+    app = _create_test_app()
 
     @app.get("/_test/raise")
     async def raise_test_error() -> None:

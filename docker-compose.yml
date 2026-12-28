@@ -115,7 +115,8 @@ services:
     expose:
       - "8000"
     networks:
-      - ai-resolver
+      ai-resolver: {}
+      ai-browser: {}
     secrets:
       - aegiscore_ai_resolver_current
       - aegiscore_internal_ca_bundle
@@ -150,12 +151,19 @@ services:
     depends_on:
       api:
         condition: service_healthy
+      ai-service:
+        condition: service_healthy
+    networks:
+      default: {}
+      ai-browser: {}
 
 volumes:
   aegiscore-postgres:
 
 networks:
   default: {}
+  ai-browser:
+    internal: true
   ai-resolver:
     internal: true
     ipam:
