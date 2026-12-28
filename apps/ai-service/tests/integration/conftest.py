@@ -24,6 +24,13 @@ MIGRATOR_ROLE = "aegiscore_ai_migrator_test"
 RUNTIME_ROLE = "aegiscore_ai_runtime_test"
 
 
+class RedactedDatabaseUrl(str):
+    """Keep pytest fixture displays from printing an integration DSN."""
+
+    def __repr__(self) -> str:
+        return "<redacted database URL>"
+
+
 @dataclass(frozen=True)
 class TestDatabaseRoles:
     admin_url: str = field(repr=False)
@@ -42,7 +49,7 @@ def isolated_ai_test_database() -> Iterator[str]:
     # Use raw psycopg so no dialect discovery SQL can precede the guard.
     with psycopg.connect(database_url) as connection:
         assert_ai_test_database(connection)
-    yield database_url
+    yield RedactedDatabaseUrl(database_url)
 
 
 @pytest.fixture(scope="session")
@@ -56,24 +63,74 @@ def isolated_ai_test_roles(isolated_ai_test_database: str) -> TestDatabaseRoles:
         with connection.cursor() as cursor:
             cursor.execute(
                 sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
-                    sql.Identifier(MIGRATOR_ROLE), sql.Literal(migration_password)
+                    sql.Identifier(MIGRATOR_ROLE),
+                    sql.Literal(migration_password),
                 )
             )
             cursor.execute(
                 sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
-                    sql.Identifier(RUNTIME_ROLE), sql.Literal(runtime_password)
+                    sql.Identifier(RUNTIME_ROLE),
+                    sql.Literal(runtime_password),
                 )
             )
             cursor.execute(
                 sql.SQL(
-                    "GRANT CONNECT, CREATE ON DATABASE aegiscore_ai_test TO {}"
+                    "ALTER ROLE {} WITH NOINHERIT NOSUPERUSER NOCREATEDB "
+                    "NOCREATEROLE NOREPLICATION"
                 ).format(sql.Identifier(MIGRATOR_ROLE))
+            )
+            cursor.execute(
+                sql.SQL(
+                    "ALTER ROLE {} WITH NOINHERIT NOSUPERUSER NOCREATEDB "
+                    "NOCREATEROLE NOREPLICATION"
+                ).format(sql.Identifier(RUNTIME_ROLE))
+            )
+            cursor.execute(
+                sql.SQL("ALTER ROLE {} SET search_path = pg_catalog, ai").format(
+                    sql.Identifier(MIGRATOR_ROLE)
+                )
+            )
+            cursor.execute(
+                sql.SQL("ALTER ROLE {} SET search_path = pg_catalog, ai").format(
+                    sql.Identifier(RUNTIME_ROLE)
+                )
+            )
+            cursor.execute(
+                sql.SQL("GRANT CONNECT ON DATABASE aegiscore_ai_test TO {}").format(
+                    sql.Identifier(MIGRATOR_ROLE)
+                )
             )
             cursor.execute(
                 sql.SQL("GRANT CONNECT ON DATABASE aegiscore_ai_test TO {}").format(
                     sql.Identifier(RUNTIME_ROLE)
                 )
             )
+            cursor.execute(
+                sql.SQL("CREATE SCHEMA ai AUTHORIZATION {}").format(
+                    sql.Identifier(MIGRATOR_ROLE)
+                )
+            )
+            cursor.execute(
+                sql.SQL("GRANT USAGE, CREATE ON SCHEMA ai TO {}").format(
+                    sql.Identifier(MIGRATOR_ROLE)
+                )
+            )
+            cursor.execute(
+                "CREATE TABLE public.ai_migration_scope_sentinel "
+                "(id integer PRIMARY KEY, marker text NOT NULL)"
+            )
+            cursor.execute(
+                "INSERT INTO public.ai_migration_scope_sentinel (id, marker) "
+                "VALUES (1, 'preserve')"
+            )
+            cursor.execute(
+                "SELECT has_database_privilege(%s, current_database(), 'CREATE')",
+                (MIGRATOR_ROLE,),
+            )
+            if cursor.fetchone() != (False,):
+                raise RuntimeError(
+                    "AI migration test role unexpectedly has database CREATE"
+                )
     return TestDatabaseRoles(
         admin_url=isolated_ai_test_database,
         migration_role=MIGRATOR_ROLE,

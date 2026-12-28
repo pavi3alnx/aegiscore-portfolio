@@ -23,6 +23,8 @@ RUN groupadd --system --gid 10001 aegiscore-ai \
       --home-dir /nonexistent --shell /usr/sbin/nologin aegiscore-ai
 COPY --from=build /opt/venv /opt/venv
 COPY app ./app
+COPY alembic ./alembic
+COPY alembic.ini ./alembic.ini
 
 USER 10001:10001
 EXPOSE 8000
