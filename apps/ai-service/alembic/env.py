@@ -44,8 +44,16 @@ def run_migrations_online() -> None:
         verify_migration_database(raw_connection, expected_database)
         raw_connection.commit()
         with raw_connection.cursor() as cursor:
-            cursor.execute("CREATE SCHEMA IF NOT EXISTS ai")
-        raw_connection.commit()
+            cursor.execute(
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace "
+                "WHERE nspname = 'ai')"
+            )
+            schema_exists = cursor.fetchone()
+        if schema_exists != (True,):
+            raise RuntimeError(
+                "The AI schema must be provisioned before running migrations"
+            )
+        raw_connection.rollback()
         connectable = create_engine(
             "postgresql+psycopg://",
             creator=lambda: raw_connection,
