@@ -9,7 +9,7 @@ import psycopg
 from sqlalchemy import create_engine, pool
 
 from alembic import context
-from app.db.identity import verify_migration_database
+from app.db.identity import database_url_from_environment, verify_migration_database
 
 config = context.config
 if config.config_file_name is not None:
@@ -26,12 +26,16 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
-    database_url = os.environ.get("AI_MIGRATION_DATABASE_URL")
-    expected_database = os.environ.get("AI_MIGRATION_EXPECTED_DATABASE")
-    if not database_url or not expected_database:
+    try:
+        database_url = database_url_from_environment("AI_MIGRATION_DATABASE_URL")
+    except RuntimeError:
         raise RuntimeError(
-            "AI_MIGRATION_DATABASE_URL and AI_MIGRATION_EXPECTED_DATABASE "
-            "must be explicitly configured"
+            "AI migration database connection is not configured"
+        ) from None
+    expected_database = os.environ.get("AI_MIGRATION_EXPECTED_DATABASE")
+    if not expected_database:
+        raise RuntimeError(
+            "AI_MIGRATION_EXPECTED_DATABASE must be explicitly configured"
         )
 
     raw_connection = psycopg.connect(database_url)

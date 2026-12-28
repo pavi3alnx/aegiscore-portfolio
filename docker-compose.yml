@@ -9,6 +9,9 @@ services:
       - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
     volumes:
       - aegiscore-postgres:/var/lib/postgresql/data
+    networks:
+      default: {}
+      ai-database: {}
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
@@ -100,11 +103,37 @@ services:
       retries: 12
       start_period: 10s
 
+  ai-migrate:
+    build:
+      context: apps/ai-service
+    environment:
+      AI_MIGRATION_DATABASE_URL_FILE: /run/secrets/aegiscore_ai_migration_database_url
+      AI_MIGRATION_EXPECTED_DATABASE: ${AI_MIGRATION_EXPECTED_DATABASE:-${POSTGRES_DB:-aegiscore_app}}
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      ai-database: {}
+    secrets:
+      - aegiscore_ai_migration_database_url
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 128
+
   ai-service:
     build:
       context: apps/ai-service
     environment:
       AI_PROVIDER: stub
+      AI_DATABASE_URL_FILE: /run/secrets/aegiscore_ai_runtime_database_url
       AI_EXPRESS_RESOLVER_ORIGIN: https://aegiscore-api-internal:3443
       AI_EXPRESS_RESOLVER_CA_FILE: /run/secrets/aegiscore_internal_ca_bundle
       AI_EXPRESS_RESOLVER_SERVICE_ID: ai-service
@@ -115,14 +144,20 @@ services:
     expose:
       - "8000"
     networks:
+      ai-database: {}
       ai-resolver: {}
       ai-browser: {}
     secrets:
+      - aegiscore_ai_runtime_database_url
       - aegiscore_ai_resolver_current
       - aegiscore_internal_ca_bundle
     depends_on:
       api:
         condition: service_healthy
+      db:
+        condition: service_healthy
+      ai-migrate:
+        condition: service_completed_successfully
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=16m
@@ -164,6 +199,8 @@ networks:
   default: {}
   ai-browser:
     internal: true
+  ai-database:
+    internal: true
   ai-resolver:
     internal: true
     ipam:
@@ -179,3 +216,7 @@ secrets:
     file: ./apps/api/.compose-data/ai-security/express-internal.key
   aegiscore_internal_tls_cert:
     file: ./apps/api/.compose-data/ai-security/express-internal.pem
+  aegiscore_ai_runtime_database_url:
+    file: ./apps/ai-service/.compose-data/ai-runtime-database-url
+  aegiscore_ai_migration_database_url:
+    file: ./apps/ai-service/.compose-data/ai-migration-database-url

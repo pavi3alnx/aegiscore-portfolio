@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
 import re
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
@@ -66,6 +65,7 @@ from app.db.conversation_repository import (
     NotOwned,
     ReplayConflict,
 )
+from app.db.identity import database_url_from_environment
 from app.errors import ProviderFailure, ProviderFailureCode
 from app.settings import Settings, load_settings
 
@@ -91,9 +91,12 @@ class ApiFailure(Exception):
 
 
 def _connection_factory_from_environment() -> Callable[[], Connection[Any]]:
-    url = os.environ.get("AI_DATABASE_URL", "").strip()
-    if not url:
-        raise ApiFailure(503, "AI_DATABASE_UNAVAILABLE", "AI storage is unavailable")
+    try:
+        url = database_url_from_environment("AI_DATABASE_URL")
+    except RuntimeError as error:
+        raise ApiFailure(
+            503, "AI_DATABASE_UNAVAILABLE", "AI storage is unavailable"
+        ) from error
     return lambda: psycopg.connect(url)
 
 
