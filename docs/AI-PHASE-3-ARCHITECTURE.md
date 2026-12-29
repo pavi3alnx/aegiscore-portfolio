@@ -8,10 +8,13 @@ Task 1 governance and Task 2 pgvector-baseline commits on the implementation
 branch. Task 3's policy-domain models and Alembic revision are implemented in
 commit `0f783f35ce247077a6105692dd205ca8364a0a7e` and verified against
 disposable PostgreSQL 17; they are not yet merged or applied to the Compose
-database. Task 4's isolated parser worker and spool contracts are implemented
-on the branch and verified with synthetic documents and an isolated Docker
-smoke. Admin upload routes and worker-to-database orchestration are not yet
-implemented; retrieval and provider integrations remain future work.
+database. Task 4's isolated parser worker and spool contracts are committed and
+pushed as `853c35a4d44fae2f78a0f539f135ee41704cd2d1`, and were verified with
+synthetic documents and an isolated Docker smoke. Task 5's deterministic
+chunker, lease-fenced chunk repository, and source-mapping migration are
+implemented and verified on the feature branch. Admin upload routes and
+worker-to-database orchestration are not yet implemented; retrieval and
+provider integrations remain future work.
 
 Phase 3 adds a governed policy-document catalogue, safe text extraction,
 versioned section chunks, an embedding interface, pgvector retrieval, and concise
@@ -224,6 +227,15 @@ successful `CHUNK` run. An expired worker cannot complete the run until it
 reclaims a new fence. This prevents stale workers, mismatched tool versions,
 or partial runs from making a version reviewable.
 
+Task 5 adds Alembic revision `20261229_0004` for exact parser-unit mappings on
+`ai.policy_chunk`: `source_unit_kind`, `source_unit_start`, and
+`source_unit_end`, with checks that page mappings and TXT character offsets
+match their source kind. It refuses to upgrade if chunk rows already exist,
+because those rows cannot be assigned trustworthy source-unit ranges by guess;
+an owner-reviewed backfill is required before upgrading any populated database.
+Its downgrade also refuses while chunks exist. This revision remains inside
+the pre-provisioned `ai` schema and does not alter Prisma or `public` objects.
+
 Archiving is a separate logical-document operation recorded with an
 administrator event. It excludes all its versions from new requests without
 changing immutable version bytes or historical evidence. Controlled deletion
@@ -273,18 +285,18 @@ approval before production documents are accepted.
 All durable policy rows and vector indexes live only in `ai`; do not add policy,
 chunk, embedding, or document relations to Prisma's `public` business models.
 
-| Table                           | Purpose and important constraints                                                                                                                                                                                                                                |
-| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ai.policy_document`            | Stable logical policy ID and creation metadata. No mutable current-version pointer; current applicability is derived from version status/intervals.                                                                                                              |
-| `ai.policy_document_version`    | Immutable version number, original bytes, normalized media type, SHA-256, upload actor, server-controlled audience, lifecycle, parser/chunker versions, effective interval, review/publish/withdraw timestamps. Unique `(document_id, version)`.                 |
-| `ai.policy_category_assignment` | Administrator-assigned exact category strings and an explicit authoritative marker bound to a policy version; uniqueness and publication constraints prevent ambiguous assignments.                                                                              |
-| `ai.policy_category_conflict`   | Admin-recorded unresolved/resolved conflict scoped to category, authoritative version/evidence references and effective interval; an unresolved active row blocks request analysis.                                                                              |
-| `ai.policy_processing_run`      | Idempotent `PARSE`, `CHUNK`, or `EMBED` stage record keyed by version, source hash, tool versions, and profile; bounded status, attempt, lease/fencing, sanitized failure code, and timestamps.                                                                  |
-| `ai.policy_chunk`               | Immutable chunk ID, version ID, source digest, and the exact `CHUNK` processing-run ID/fencing token that produced it, plus ordinal, normalized section path, page start/end, text and text hash. Unique `(version_id, ordinal)` and indexes by version/section. |
-| `ai.embedding_profile`          | Non-secret model/provider label, immutable model version, dimensions and distance metric. No credentials. A profile change creates a new identity.                                                                                                               |
-| `ai.policy_chunk_embedding`     | Version/chunk/profile IDs, `vector(8)` synthetic vector, source and chunk hashes, and the exact embedding-run ID/fencing token. Unique `(chunk_id, profile_id, chunk_sha256)`.                                                                                   |
-| `ai.policy_answer_evidence`     | Persisted bounded reference from an answer/run to exact chunk/version IDs, content hash, and UTC retrieval timestamp; never a duplicate policy body.                                                                                                             |
-| `ai.policy_admin_event`         | Append-only upload/review/category/authority/publish/withdraw/archive/deletion/conflict-resolution actor, action, document/version IDs, hashes and metadata; no full document text.                                                                              |
+| Table                           | Purpose and important constraints                                                                                                                                                                                                                                                        |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ai.policy_document`            | Stable logical policy ID and creation metadata. No mutable current-version pointer; current applicability is derived from version status/intervals.                                                                                                                                      |
+| `ai.policy_document_version`    | Immutable version number, original bytes, normalized media type, SHA-256, upload actor, server-controlled audience, lifecycle, parser/chunker versions, effective interval, review/publish/withdraw timestamps. Unique `(document_id, version)`.                                         |
+| `ai.policy_category_assignment` | Administrator-assigned exact category strings and an explicit authoritative marker bound to a policy version; uniqueness and publication constraints prevent ambiguous assignments.                                                                                                      |
+| `ai.policy_category_conflict`   | Admin-recorded unresolved/resolved conflict scoped to category, authoritative version/evidence references and effective interval; an unresolved active row blocks request analysis.                                                                                                      |
+| `ai.policy_processing_run`      | Idempotent `PARSE`, `CHUNK`, or `EMBED` stage record keyed by version, source hash, tool versions, and profile; bounded status, attempt, lease/fencing, sanitized failure code, and timestamps.                                                                                          |
+| `ai.policy_chunk`               | Immutable chunk ID, version ID, source digest, and exact `CHUNK` run/fencing token, plus ordinal, normalized section path, page range, parser-unit kind/range, TXT character offsets when applicable, text and text hash. Unique `(version_id, ordinal)` and indexes by version/section. |
+| `ai.embedding_profile`          | Non-secret model/provider label, immutable model version, dimensions and distance metric. No credentials. A profile change creates a new identity.                                                                                                                                       |
+| `ai.policy_chunk_embedding`     | Version/chunk/profile IDs, `vector(8)` synthetic vector, source and chunk hashes, and the exact embedding-run ID/fencing token. Unique `(chunk_id, profile_id, chunk_sha256)`.                                                                                                           |
+| `ai.policy_answer_evidence`     | Persisted bounded reference from an answer/run to exact chunk/version IDs, content hash, and UTC retrieval timestamp; never a duplicate policy body.                                                                                                                                     |
+| `ai.policy_admin_event`         | Append-only upload/review/category/authority/publish/withdraw/archive/deletion/conflict-resolution actor, action, document/version IDs, hashes and metadata; no full document text.                                                                                                      |
 
 Phase 3 uses exactly one immutable, non-semantic `synthetic-v1` profile with
 dimension 8 and cosine distance. The SQL column is `vector(8)` and the profile row
@@ -435,9 +447,18 @@ routine rollback.
    memory, process and wall-clock limits.
 5. The implemented Task 4 FastAPI-side contract validates a strict result
    envelope, run/version IDs, source digest, tool version, fencing token,
-   output digest, units and size. Persisting parse results and advancing the
-   `CHUNK` run by CAS are not implemented yet; Task 5 integrates deterministic
-   chunking with the database.
+   output digest, units and size. Task 5 now provides deterministic chunking
+   (`policy-chunker-v1`, `nfc-lf-v1`) and a transactionally lease-fenced
+   repository. It validates the active `CHUNK` run, source/version/tool identity
+   and fence, writes the complete ordered chunk set atomically, then marks the
+   run successful. An identical completed replay returns the stored chunks;
+   stale fences and conflicting replays write no partial rows. Default bounds
+   are 1,800 characters per chunk, 200 characters of overlap, 10,000 chunks,
+   and 5 MiB of normalized text; deployments may lower but not raise compiled
+   safety ceilings. PDF/DOCX text is NFC/LF normalized and mapped to exact
+   parser units; TXT keeps exact source character coordinates. The module and
+   repository are implemented, but upload-route orchestration, persisting the
+   PARSE result, and advancing from PARSE to CHUNK remain Task 6 work.
    Duplicate delivery cannot create a second result for the same processing key.
 6. An administrator reviews the original and extracted text, completed chunks,
    audience and dates before publication. Only a successful transaction makes
@@ -476,12 +497,14 @@ no-follow and exclusive-create flags where applicable, and verify the final
 resolved parent before use. Output is a bounded strict JSON envelope with the
 same run ID, policy-version ID, source digest, parser version, and fence; FastAPI
 validates all fields and must recheck the live DB lease before accepting it.
-That DB-integrated acceptance is not yet implemented. The implemented
+That parser-result DB acceptance is not yet implemented. The implemented
 acknowledgement handshake writes an exact task/fence acknowledgement only after
 the caller's durable decision; the worker removes its output, then FastAPI may
 remove its input and active lock after verified terminal cleanup. A stale fence
-or mismatched digest is rejected. Recovery/lease orchestration remains a Task 5
-integration responsibility: it must check DB state before stale cleanup, never
+or mismatched digest is rejected. Task 5 now verifies the live database lease
+when persisting chunks, but full parser-to-chunk lease recovery and worker
+orchestration remain Task 6 integration work. Recovery must check DB state
+before stale cleanup, never
 delete the immutable source version, and replay the same stage key with a new
 fence after expiry. Duplicate delivery reuses the existing task/result; only
 one worker-visible job is permitted.

@@ -23,13 +23,15 @@ credentials or the public schema.
 **Implementation status on `feature/ai-phase-3-implementation`:** Tasks 1 and 2
 are committed and pushed. Task 3 is committed as
 `0f783f35ce247077a6105692dd205ca8364a0a7e`; its fresh/repeat PostgreSQL 17,
-privilege, and AI unit/evaluation checks passed. Task 4 is implemented in the
-current worktree but is not committed or pushed yet. Its parser worker uses
+privilege, and AI unit/evaluation checks passed. Task 4 is committed and pushed
+as `853c35a4d44fae2f78a0f539f135ee41704cd2d1`. Task 5 is implemented in the
+current worktree and its targeted checks passed. The parser worker uses
 `pypdf==7.4.2` (BSD-3-Clause) for PDF and standard-library ZIP/XML parsing for
 DOCX; TXT is strict UTF-8. Worker tests, isolated spool smoke, worker checks,
-and Linux AI unit/evaluation tests have passed as recorded below. Admin upload,
-database lease integration, parse-result persistence, and chunking are not
-implemented; those remain later-task work.
+and Linux AI unit/evaluation tests have passed as recorded below. Task 5 adds
+deterministic chunking, source-unit mapping, and lease-fenced chunk persistence.
+Admin upload routes, parser-result persistence, and parse-to-chunk orchestration
+remain later-task work.
 
 Implementation order follows the dependency graph below. Task 1 decisions and
 Task 2's disposable database baseline are gates. Once they pass, parser
@@ -341,17 +343,28 @@ recorded owner/security decisions.
 before any final administrator review or publication.
 
 **Expected files/modules:** `apps/ai-service/app/policies/chunking.py`,
-repository methods, parser integration tests, and policy draft/review response
-models.
+`apps/ai-service/app/policies/repository.py`, migration
+`20261229_0004_chunk_source_mapping.py`, and unit/integration tests. Policy HTTP
+draft/review response models and route integration remain Task 6 work.
 
 **Dependencies:** Tasks 3 and 4.
 
-**Implementation details:** Normalize line endings and Unicode with a versioned
-normalizer. Preserve source page and heading paths; split only at safe section
-and bounded-size boundaries. Persist chunker version, source text hash, ordinal,
-page range, section path and exact source mapping. Key processing by immutable
-source/version and parser/normalizer/chunker revision; duplicate jobs return the
-same completed result. Empty or unmapped text cannot enter review or publish.
+**Implementation details:** Use `policy-chunker-v1` and `nfc-lf-v1`. PDF and
+DOCX units are NFC/LF normalized; TXT preserves exact character coordinates.
+Group by parser unit kind and section; do not coalesce PDF pages. Split at safe
+whitespace/section boundaries with default 1,800-character chunks and 200
+characters of overlap. Enforce 10,000 chunks and 5 MiB normalized-text ceilings
+that callers may lower but not raise. Stable UUID5 IDs bind the immutable policy
+version, source digest, chunker version, ordinal, and chunk digest. Persist
+source-unit kind/range, page range or TXT offsets, section, exact text and hash.
+The repository locks the processing run, requires the current unexpired CHUNK
+lease/fence, inserts the complete set transactionally, and marks the run
+SUCCEEDED. Exact completed replays return persisted rows; stale fences and
+conflicting replays fail without partial writes. Migration 0004 adds the source
+mapping columns only when `ai.policy_chunk` is empty; it refuses populated-row
+upgrades or downgrades rather than inventing mappings. An owner-reviewed
+backfill is required before upgrading any populated database. Parse-result
+persistence and automatic PARSE-to-CHUNK orchestration are not included here.
 
 **Security requirements:** Bound bytes, characters/tokens, number of chunks,
 metadata depth and total database writes. Do not turn document links, macros,
@@ -367,6 +380,20 @@ text hash. The admin review API cannot publish until these mappings are complete
 **Required tests:** Deterministic output, boundaries, duplicate/restart, stale
 fence, page/heading preservation, normalization, Unicode, oversized corpus,
 empty text rejection, exact source mapping and cross-version isolation.
+
+**Task 5 verification performed:** 7 focused chunking unit tests passed; the
+full AI unit/evaluation suite passed 81 tests. Four integration tests passed in
+a non-root Linux runner against a separate PostgreSQL 17/pgvector container on
+an internal Docker network. That database was named exactly
+`aegiscore_ai_test`, used one tmpfs mount at `/var/lib/postgresql/data`, had no
+published port or persistent mount, and was discarded after the test. The
+integration suite verified the Phase 2 baseline before DBA extension bootstrap,
+fresh and repeat migration to revision `20261229_0004`, the `ai` objects and
+unchanged `public` objects, migration/runtime privilege boundaries, chunk
+persist/replay, stale-fence atomicity, and refusal to downgrade while rows exist.
+Ruff lint and changed-file format checks passed; mypy passed for all 41 app/test
+source files; `git diff --check` passed. No existing Compose service, volume, or
+database was used or changed.
 
 **Suggested commit:** `feat(ai): add reproducible policy chunking`
 

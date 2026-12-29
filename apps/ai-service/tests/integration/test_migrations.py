@@ -99,7 +99,7 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     command.upgrade(config, "head")
     runtime_privilege_granter()
     _assert_ai_schema_and_revision(
-        isolated_ai_test_database, public_tables_before, "20261229_0003"
+        isolated_ai_test_database, public_tables_before, "20261229_0004"
     )
     _assert_runtime_role_is_restricted(
         isolated_ai_test_roles, include_policy_tables=True
@@ -110,7 +110,7 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     # A second upgrade at head must be a safe no-op before downgrade coverage.
     command.upgrade(config, "head")
     _assert_ai_schema_and_revision(
-        isolated_ai_test_database, public_tables_before, "20261229_0003"
+        isolated_ai_test_database, public_tables_before, "20261229_0004"
     )
 
     # Exercise the prior-revision-to-head upgrade on the same disposable database.
@@ -125,7 +125,7 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     command.upgrade(config, "head")
     runtime_privilege_granter()
     _assert_ai_schema_and_revision(
-        isolated_ai_test_database, public_tables_before, "20261229_0003"
+        isolated_ai_test_database, public_tables_before, "20261229_0004"
     )
     _assert_runtime_role_is_restricted(
         isolated_ai_test_roles, include_policy_tables=True
@@ -133,6 +133,14 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     _assert_policy_schema_and_privileges(isolated_ai_test_roles)
     _assert_pgvector_bootstrap(isolated_ai_test_roles)
     _exercise_policy_lifecycle(isolated_ai_test_roles)
+    with pytest.raises(
+        RuntimeError,
+        match="Refusing to remove exact chunk source mapping while policy chunks exist",
+    ):
+        command.downgrade(config, "20261229_0003")
+    _assert_ai_schema_and_revision(
+        isolated_ai_test_database, public_tables_before, "20261229_0004"
+    )
 
 
 def _bootstrap_pgvector(roles: Any) -> None:
@@ -276,6 +284,27 @@ def _assert_policy_schema_and_privileges(roles: Any) -> None:
             ).fetchall()
         }
         assert set(policy_tables).issubset(tables)
+        source_mapping_columns = {
+            row[0]
+            for row in connection.execute(
+                """
+                SELECT a.attname
+                FROM pg_catalog.pg_attribute AS a
+                JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid
+                JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'ai' AND c.relname = 'policy_chunk'
+                    AND a.attnum > 0 AND NOT a.attisdropped
+                    AND a.attname IN (
+                        'source_unit_kind', 'source_unit_start', 'source_unit_end'
+                    )
+                """
+            ).fetchall()
+        }
+        assert source_mapping_columns == {
+            "source_unit_kind",
+            "source_unit_start",
+            "source_unit_end",
+        }
         profile = connection.execute(
             "SELECT profile_key, dimensions, distance_metric, synthetic "
             "FROM ai.embedding_profile"
@@ -487,10 +516,11 @@ def _create_reviewable_policy_version(
         """
         INSERT INTO ai.policy_chunk (
             id, policy_version_id, processing_run_id, fencing_token,
-            source_sha256, ordinal, section_path, page_start, page_end,
+            source_sha256, ordinal, source_unit_kind, source_unit_start,
+            source_unit_end, section_path, page_start, page_end,
             source_start, source_end, chunk_text, chunk_sha256, chunker_version
-        ) VALUES (%s, %s, %s, 1, %s, 1, 'Test / concurrent', 1, 1, 0, %s,
-            %s, %s, 'test-chunker-v1')
+        ) VALUES (%s, %s, %s, 1, %s, 1, 'line', 1, 1, 'Test / concurrent',
+            NULL, NULL, 0, %s, %s, %s, 'test-chunker-v1')
         """,
         (
             chunk_id,
@@ -616,10 +646,12 @@ def _exercise_policy_lifecycle(roles: Any) -> None:
             """
             INSERT INTO ai.policy_chunk (
                 id, policy_version_id, processing_run_id, fencing_token,
-                source_sha256, ordinal, section_path, page_start, page_end,
+                source_sha256, ordinal, source_unit_kind, source_unit_start,
+                source_unit_end, section_path, page_start, page_end,
                 source_start, source_end, chunk_text, chunk_sha256, chunker_version
-            ) VALUES (%s, %s, %s, 1, %s, 2, 'Test / A invalid tool', 1, 1,
-                0, %s, %s, %s, 'test-chunker-v2')
+            ) VALUES (%s, %s, %s, 1, %s, 2, 'line', 1, 1,
+                'Test / A invalid tool', NULL, NULL, 0, %s, %s, %s,
+                'test-chunker-v2')
             """,
             (
                 uuid4(),
@@ -636,10 +668,11 @@ def _exercise_policy_lifecycle(roles: Any) -> None:
             """
             INSERT INTO ai.policy_chunk (
                 id, policy_version_id, processing_run_id, fencing_token,
-                source_sha256, ordinal, section_path, page_start, page_end,
+                source_sha256, ordinal, source_unit_kind, source_unit_start,
+                source_unit_end, section_path, page_start, page_end,
                 source_start, source_end, chunk_text, chunk_sha256, chunker_version
-            ) VALUES (%s, %s, %s, 1, %s, 1, 'Test / A', 1, 1, 0, %s, %s, %s,
-                'test-chunker-v1')
+            ) VALUES (%s, %s, %s, 1, %s, 1, 'line', 1, 1, 'Test / A',
+                NULL, NULL, 0, %s, %s, %s, 'test-chunker-v1')
             """,
             (
                 chunk_a,
@@ -739,10 +772,11 @@ def _exercise_policy_lifecycle(roles: Any) -> None:
             """
             INSERT INTO ai.policy_chunk (
                 id, policy_version_id, processing_run_id, fencing_token,
-                source_sha256, ordinal, section_path, page_start, page_end,
+                source_sha256, ordinal, source_unit_kind, source_unit_start,
+                source_unit_end, section_path, page_start, page_end,
                 source_start, source_end, chunk_text, chunk_sha256, chunker_version
-            ) VALUES (%s, %s, %s, 1, %s, 1, 'Test / B stale', 1, 1, 0, %s, %s,
-                %s, 'test-chunker-v1')
+            ) VALUES (%s, %s, %s, 1, %s, 1, 'line', 1, 1, 'Test / B stale',
+                NULL, NULL, 0, %s, %s, %s, 'test-chunker-v1')
             """,
             (
                 uuid4(),
@@ -759,10 +793,11 @@ def _exercise_policy_lifecycle(roles: Any) -> None:
             """
             INSERT INTO ai.policy_chunk (
                 id, policy_version_id, processing_run_id, fencing_token,
-                source_sha256, ordinal, section_path, page_start, page_end,
+                source_sha256, ordinal, source_unit_kind, source_unit_start,
+                source_unit_end, section_path, page_start, page_end,
                 source_start, source_end, chunk_text, chunk_sha256, chunker_version
-            ) VALUES (%s, %s, %s, 2, %s, 1, 'Test / B', 1, 1, 0, %s, %s, %s,
-                'test-chunker-v1')
+            ) VALUES (%s, %s, %s, 2, %s, 1, 'line', 1, 1, 'Test / B',
+                NULL, NULL, 0, %s, %s, %s, 'test-chunker-v1')
             """,
             (
                 chunk_b,
@@ -1055,7 +1090,10 @@ def _exercise_policy_lifecycle(roles: Any) -> None:
             match="append-only",
         )
 
-    with pytest.raises(RuntimeError, match="Refusing policy schema downgrade"):
+    with pytest.raises(
+        RuntimeError,
+        match="Refusing to remove exact chunk source mapping while policy chunks exist",
+    ):
         with psycopg.connect(roles.migration_url) as connection:
             assert_ai_test_database(connection)
             connection.commit()

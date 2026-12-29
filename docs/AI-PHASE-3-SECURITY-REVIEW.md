@@ -5,18 +5,22 @@
 This review covers the policy-document ingestion, pgvector retrieval, and
 evidence explanation design in
 [`AI-PHASE-3-ARCHITECTURE.md`](AI-PHASE-3-ARCHITECTURE.md), including the
-Task 3 policy schema/lifecycle and Task 4 restricted parser worker currently on
-`feature/ai-phase-3-implementation`. Neither is merged or deployed. Task 4
-implements parser and spool primitives, but policy upload routes,
-database-backed worker orchestration, retrieval, citations, and provider
-integrations are still unimplemented. This review does not approve production
+Task 3 policy schema/lifecycle, Task 4 restricted parser worker, and Task 5
+deterministic chunking currently on `feature/ai-phase-3-implementation`. These
+Phase 3 changes are not merged or deployed. Task 4 implements parser and spool
+primitives; Task 5 implements source-mapped chunking and lease-fenced chunk
+persistence on the feature branch. Policy upload routes,
+parser-result persistence and orchestration, retrieval, citations, and provider
+integrations remain unimplemented. This review does not approve production
 data or a live provider.
 
 **Disposition: Task 3 schema/lifecycle and Task 4 parser isolation are
 implemented on the feature branch and passed their targeted synthetic-data
-checks. Task 4 is not yet committed or pushed. Remaining Phase 3 tasks may proceed only under the
-recorded project-owner product baseline; the system is NOT READY for production
-policy data or live provider use.** The baseline is in
+checks; Task 4 is committed and pushed. Task 5 chunking and persistence are
+implemented and passed targeted checks. Remaining Phase 3 tasks may proceed
+only under the recorded project-owner
+product baseline; the system is NOT READY for production policy data or live
+provider use.** The baseline is in
 [`AI-POLICY-GOVERNANCE.md`](AI-POLICY-GOVERNANCE.md). It does not grant legal,
 privacy, DBA, or deployment approval. Task-specific security and database gates
 still apply. No Phase 3 feature may approve or reject a request.
@@ -220,6 +224,20 @@ temporary isolated volumes. The parser container ran non-root with no network,
 read-only root, no capabilities, and no secrets. No database integration or
 upload/API end-to-end behavior was tested for Task 4. Existing Compose services
 and persistent volumes were not used or changed.
+
+**Task 5 verification:** 7 focused chunking unit tests and 81 total AI
+unit/evaluation tests passed. Four integration tests passed in a non-root Linux
+runner against a separate PostgreSQL 17/pgvector container on an internal
+Docker network. JSON inspection and an in-container filesystem check confirmed
+one tmpfs mount at `/var/lib/postgresql/data`, no bind/volume mount, and no
+published port. The database was exactly `aegiscore_ai_test` and temporary.
+Fresh and repeat migrations reached `20261229_0004`; the tests verified
+unchanged public objects, database role boundaries, chunk persistence/replay,
+stale-fence atomicity, and guarded downgrade. Ruff lint, changed-file Ruff
+format, mypy over 41 source files, and `git diff --check` passed. No existing
+Compose database, persistent volume, or unrelated service was used or changed.
+These tests do not prove the not-yet-built upload route or parser-to-chunk
+orchestration.
 
 ## Required security tests
 
