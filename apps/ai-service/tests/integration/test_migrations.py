@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import Barrier
 from time import sleep
-from typing import Any
-from uuid import uuid4
+from typing import Any, cast
+from uuid import UUID, uuid4
 
 import psycopg
 import pytest
@@ -15,6 +16,16 @@ from psycopg import sql
 
 from alembic import command
 from app.db.identity import assert_ai_test_database
+from app.policies.admin_repository import (
+    PolicyAdminRepository,
+    PolicyReplayConflict,
+    PolicyStateConflict,
+)
+from app.policies.api_models import CategoryAssignment
+from app.policies.chunking import chunk_policy_units
+from app.policies.ingestion_repository import PolicyIngestionRepository
+from app.policies.parser import ParsedUnit
+from app.policies.repository import ChunkRunContext, PolicyChunkRepository
 
 pytestmark = pytest.mark.integration
 
@@ -99,7 +110,7 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     command.upgrade(config, "head")
     runtime_privilege_granter()
     _assert_ai_schema_and_revision(
-        isolated_ai_test_database, public_tables_before, "20261229_0004"
+        isolated_ai_test_database, public_tables_before, "20261229_0006"
     )
     _assert_runtime_role_is_restricted(
         isolated_ai_test_roles, include_policy_tables=True
@@ -110,7 +121,7 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     # A second upgrade at head must be a safe no-op before downgrade coverage.
     command.upgrade(config, "head")
     _assert_ai_schema_and_revision(
-        isolated_ai_test_database, public_tables_before, "20261229_0004"
+        isolated_ai_test_database, public_tables_before, "20261229_0006"
     )
 
     # Exercise the prior-revision-to-head upgrade on the same disposable database.
@@ -125,7 +136,7 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     command.upgrade(config, "head")
     runtime_privilege_granter()
     _assert_ai_schema_and_revision(
-        isolated_ai_test_database, public_tables_before, "20261229_0004"
+        isolated_ai_test_database, public_tables_before, "20261229_0006"
     )
     _assert_runtime_role_is_restricted(
         isolated_ai_test_roles, include_policy_tables=True
@@ -133,14 +144,220 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     _assert_policy_schema_and_privileges(isolated_ai_test_roles)
     _assert_pgvector_bootstrap(isolated_ai_test_roles)
     _exercise_policy_lifecycle(isolated_ai_test_roles)
+    _exercise_admin_policy_lifecycle(isolated_ai_test_roles)
+    _exercise_exhausted_expired_run_recovery(isolated_ai_test_roles)
     with pytest.raises(
         RuntimeError,
-        match="Refusing to remove exact chunk source mapping while policy chunks exist",
+        match="Refusing to remove persisted policy extraction units while rows exist",
     ):
         command.downgrade(config, "20261229_0003")
     _assert_ai_schema_and_revision(
-        isolated_ai_test_database, public_tables_before, "20261229_0004"
+        isolated_ai_test_database, public_tables_before, "20261229_0006"
     )
+
+
+def _exercise_admin_policy_lifecycle(roles: Any) -> None:
+    """Exercise upload through audited publication as the restricted runtime."""
+
+    actor_id = uuid4()
+    client_request_id = uuid4()
+    source_text = "Synthetic travel policy requires a receipt."
+    source = source_text.encode("utf-8")
+    with psycopg.connect(roles.runtime_url) as connection:
+        assert_ai_test_database(connection)
+        admin = PolicyAdminRepository(connection)
+        response, replayed = admin.create_upload(
+            actor_id,
+            client_request_id,
+            filename="travel-policy.txt",
+            media_type="text/plain",
+            original_bytes=source,
+            upload_limit_per_hour=10,
+        )
+        assert not replayed
+        replay, replayed = admin.create_upload(
+            actor_id,
+            client_request_id,
+            filename="travel-policy.txt",
+            media_type="text/plain",
+            original_bytes=source,
+            upload_limit_per_hour=10,
+        )
+        assert replayed and replay == response
+        with pytest.raises(PolicyReplayConflict):
+            admin.create_upload(
+                actor_id,
+                client_request_id,
+                filename="travel-policy.txt",
+                media_type="text/plain",
+                original_bytes=b"changed source",
+                upload_limit_per_hour=10,
+            )
+
+        version_id = UUID(str(response["versionId"]))
+        process, process_replay = admin.begin_processing(
+            actor_id, uuid4(), version_id=version_id, expected_version=1
+        )
+        assert not process_replay and process["status"] == "PROCESSING"
+        ingestion = PolicyIngestionRepository(connection)
+        parse_claim = ingestion.claim_parse(version_id, lease_seconds=60)
+        assert parse_claim is not None
+        task = parse_claim.parser_task()
+        unit = ParsedUnit(
+            kind="line",
+            source_index=1,
+            section_path="Travel",
+            text=source_text,
+            source_start=0,
+            source_end=len(source_text),
+        )
+        chunk_run_id = ingestion.finish_parse_success(task, (unit,))
+        chunk_claim = ingestion.claim_chunk(version_id, lease_seconds=60)
+        assert chunk_claim is not None and chunk_claim[0] == chunk_run_id
+        chunks = chunk_policy_units(
+            ingestion.load_units(version_id),
+            policy_version_id=version_id,
+            source_sha256=parse_claim.source_sha256,
+        )
+        persisted = PolicyChunkRepository(connection).persist(
+            ChunkRunContext(
+                run_id=chunk_run_id,
+                policy_version_id=version_id,
+                source_sha256=parse_claim.source_sha256,
+                fencing_token=chunk_claim[1],
+            ),
+            chunks,
+        )
+        assert persisted.chunks == chunks
+        assert ingestion.finish_review_ready(version_id)
+
+        categories, category_replay = admin.assign_categories(
+            actor_id,
+            uuid4(),
+            version_id=version_id,
+            expected_version=1,
+            categories=(CategoryAssignment(category="Travel", authoritative=True),),
+        )
+        assert not category_replay
+        assert cast(list[dict[str, object]], categories["categories"]) == [
+            {"category": "Travel", "authoritative": True}
+        ]
+        review_token = admin.review_token(version_id)
+        approved, review_replay = admin.review(
+            actor_id,
+            uuid4(),
+            version_id=version_id,
+            expected_version=1,
+            source_sha256=parse_claim.source_sha256,
+            review_token=review_token,
+            decision="APPROVE",
+            rationale="Synthetic source mapping inspected.",
+        )
+        assert not review_replay and approved["status"] == "REVIEW_REQUIRED"
+        published, publish_replay = admin.publish(
+            actor_id,
+            uuid4(),
+            version_id=version_id,
+            expected_version=1,
+            source_sha256=parse_claim.source_sha256,
+            review_token=review_token,
+            effective_from=datetime.now(UTC),
+            effective_until=None,
+        )
+        assert not publish_replay and published["status"] == "PUBLISHED"
+        status = admin.get_processing_status(version_id)
+        assert status["status"] == "PUBLISHED"
+        runs = cast(list[dict[str, object]], status["runs"])
+        assert [run["status"] for run in runs] == [
+            "SUCCEEDED",
+            "SUCCEEDED",
+        ]
+        next_request_id = uuid4()
+        next_version, next_replayed = admin.create_version(
+            actor_id,
+            next_request_id,
+            document_id=UUID(str(response["documentId"])),
+            expected_parent_version=1,
+            filename="travel-policy-v2.txt",
+            media_type="text/plain",
+            original_bytes=b"Synthetic updated travel policy.",
+            upload_limit_per_hour=10,
+        )
+        assert not next_replayed and next_version["version"] == 2
+        next_replay, next_replayed = admin.create_version(
+            actor_id,
+            next_request_id,
+            document_id=UUID(str(response["documentId"])),
+            expected_parent_version=1,
+            filename="travel-policy-v2.txt",
+            media_type="text/plain",
+            original_bytes=b"Synthetic updated travel policy.",
+            upload_limit_per_hour=10,
+        )
+        assert next_replayed and next_replay == next_version
+        archived, archive_replayed = admin.archive(
+            actor_id,
+            uuid4(),
+            UUID(str(response["documentId"])),
+        )
+        assert not archive_replayed and archived["archived"] is True
+        with pytest.raises(PolicyStateConflict, match="archived policy"):
+            admin.create_version(
+                actor_id,
+                uuid4(),
+                document_id=UUID(str(response["documentId"])),
+                expected_parent_version=2,
+                filename="travel-policy-v3.txt",
+                media_type="text/plain",
+                original_bytes=b"Synthetic archived policy cannot be versioned.",
+                upload_limit_per_hour=10,
+            )
+        deletion, deletion_replayed = admin.request_deletion(
+            actor_id,
+            uuid4(),
+            UUID(str(response["documentId"])),
+        )
+        assert not deletion_replayed and deletion["status"] == "REQUESTED"
+
+
+def _exercise_exhausted_expired_run_recovery(roles: Any) -> None:
+    """The final expired lease becomes terminal without changing its fence."""
+
+    with psycopg.connect(roles.runtime_url) as connection:
+        assert_ai_test_database(connection)
+        admin = PolicyAdminRepository(connection)
+        uploaded, _ = admin.create_upload(
+            uuid4(),
+            uuid4(),
+            filename="retry-policy.txt",
+            media_type="text/plain",
+            original_bytes=b"Synthetic retry policy.",
+            upload_limit_per_hour=10,
+        )
+        version_id = UUID(str(uploaded["versionId"]))
+        process, _ = admin.begin_processing(
+            uuid4(), uuid4(), version_id=version_id, expected_version=1
+        )
+        assert process["status"] == "PROCESSING"
+        ingestion = PolicyIngestionRepository(connection)
+        run_id: UUID | None = None
+        for expected_attempt in (1, 2, 3):
+            claim = ingestion.claim_parse(version_id, lease_seconds=1)
+            assert claim is not None and claim.attempt == expected_attempt
+            run_id = claim.run_id
+            sleep(1.05)
+        assert ingestion.claim_parse(version_id, lease_seconds=1) is None
+        run = connection.execute(
+            "SELECT status, attempt, safe_failure_code, fencing_token "
+            "FROM ai.policy_processing_run WHERE id = %s",
+            (run_id,),
+        ).fetchone()
+        version = connection.execute(
+            "SELECT status FROM ai.policy_document_version WHERE id = %s",
+            (version_id,),
+        ).fetchone()
+        assert run == ("FAILED", 3, "RETRY_EXHAUSTED", 3)
+        assert version == ("PROCESSING_FAILED",)
 
 
 def _bootstrap_pgvector(roles: Any) -> None:
@@ -274,6 +491,7 @@ def _assert_policy_schema_and_privileges(roles: Any) -> None:
         "policy_chunk_embedding",
         "policy_answer_evidence",
         "policy_admin_event",
+        "policy_extracted_unit",
     )
     with psycopg.connect(roles.admin_url) as connection:
         assert_ai_test_database(connection)
@@ -336,6 +554,7 @@ def _assert_policy_schema_and_privileges(roles: Any) -> None:
                 has_schema_privilege(%s, 'public', 'CREATE'),
                 has_table_privilege(%s, 'ai.embedding_profile', 'SELECT'),
                 has_table_privilege(%s, 'ai.embedding_profile', 'INSERT'),
+                has_table_privilege(%s, 'ai.policy_document', 'UPDATE'),
                 has_table_privilege(%s, 'ai.policy_document_version', 'UPDATE'),
                 has_column_privilege(
                     %s, 'ai.policy_document_version', 'status', 'UPDATE'
@@ -357,24 +576,25 @@ def _assert_policy_schema_and_privileges(roles: Any) -> None:
                     %s, 'ai.guard_policy_version_update()', 'EXECUTE'
                 )
             """,
-            (roles.runtime_role,) * 15,
+            (roles.runtime_role,) * 16,
         ).fetchone()
         assert checks == (
-            True,
-            False,
-            False,
-            True,
-            False,
-            False,
-            True,
-            False,
-            True,
-            False,
-            False,
-            False,
-            False,
-            False,
-            False,
+            True,  # ai schema usage
+            False,  # no ai schema create
+            False,  # no public schema create
+            True,  # embedding profile select
+            False,  # embedding profile insert
+            False,  # no policy document update
+            False,  # no table-wide policy version update
+            True,  # status column update only
+            False,  # source bytes immutable
+            True,  # processing lease fence update
+            False,  # processing source digest immutable
+            False,  # business audit update
+            False,  # business audit delete
+            False,  # business audit truncate
+            False,  # migration version table hidden
+            False,  # guard function not executable
         )
         for table in policy_tables:
             assert connection.execute(
@@ -1218,6 +1438,7 @@ def _assert_runtime_role_is_restricted(
                     "policy_answer_evidence",
                     "policy_admin_event",
                     "embedding_profile",
+                    "policy_extracted_unit",
                 }
             )
         assert accessed_tables == expected_accessed_tables

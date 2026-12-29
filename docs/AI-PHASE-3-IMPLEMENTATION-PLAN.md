@@ -30,8 +30,11 @@ current worktree and its targeted checks passed. The parser worker uses
 DOCX; TXT is strict UTF-8. Worker tests, isolated spool smoke, worker checks,
 and Linux AI unit/evaluation tests have passed as recorded below. Task 5 adds
 deterministic chunking, source-unit mapping, and lease-fenced chunk persistence.
-Admin upload routes, parser-result persistence, and parse-to-chunk orchestration
-remain later-task work.
+Task 6 is implemented in the current worktree: Admin-only routes, immutable
+parser-unit persistence, parse-to-chunk orchestration, and policy lifecycle
+transactions are present. Targeted AI checks pass (106 tests), API regression
+checks pass, and web typecheck/format/tests pass (50 tests). The separate Task 6
+commit is pending final diff review.
 
 Implementation order follows the dependency graph below. Task 1 decisions and
 Task 2's disposable database baseline are gates. Once they pass, parser
@@ -344,8 +347,8 @@ before any final administrator review or publication.
 
 **Expected files/modules:** `apps/ai-service/app/policies/chunking.py`,
 `apps/ai-service/app/policies/repository.py`, migration
-`20261229_0004_chunk_source_mapping.py`, and unit/integration tests. Policy HTTP
-draft/review response models and route integration remain Task 6 work.
+`20261229_0004_chunk_source_mapping.py`, and unit/integration tests. Task 6
+adds the policy HTTP route integration and parser-result persistence.
 
 **Dependencies:** Tasks 3 and 4.
 
@@ -403,8 +406,11 @@ database was used or changed.
 review and publish complete source-mapped versions through a narrow, replay-safe
 API.
 
-**Expected files/modules:** `apps/ai-service/app/policies/api_models.py`, router
-and service; `app/main.py`; admin UI service contract; AI/API tests. The fixed
+**Expected files/modules:** `apps/ai-service/app/policies/api_models.py`,
+`admin_api.py`, `admin_repository.py`, `ingestion.py`, and
+`ingestion_repository.py`; migrations `20261229_0005` and `20261229_0006`;
+`app/main.py`; Nginx forwarding, Compose feature flag, web service contract,
+and AI/API/web tests. The fixed
 request-context Express operation is not part of this task; Task 8 implements
 it from the Task 1 approved contract.
 
@@ -416,10 +422,11 @@ on Task 8's separate Express operation.
 state-changing operation; bind replay fingerprints to exact version/hash/
 operation. Use expected-version/ETag for review, publish, reject and withdraw.
 Reject caller-supplied actor, owner, audience, parser state, content hash, or
-effective status. Stream upload into quarantine without unbounded body buffering.
-Permit draft inspection after parse/chunk mapping. Final review/publication
-accepts only an exact `REVIEW_REQUIRED` version whose complete chunks have been
-shown to the admin. Write `policy_admin_event` in the same transaction as each
+effective status. Bound uploads at Nginx and FastAPI to the configured 20 MiB
+development ceiling and persist immutable source bytes before processing.
+Permit draft inspection after parse/chunk mapping. The UI retrieves complete
+chunks and source mappings; review requests bind the exact version, source
+digest, and server-validated review token. Write `policy_admin_event` in the same transaction as each
 admin state change. Published versions are searchable only after Task 7 has a
 matching successful embedding run.
 
@@ -449,6 +456,13 @@ replay/mismatch/concurrency, publication-before-chunk rejection, audit
 atomicity, cross-user/admin data access, and withdrawal visibility.
 
 **Suggested commit:** `feat(ai): add audited admin policy lifecycle API`
+
+**Implementation status:** The API and PostgreSQL lifecycle coverage are
+implemented on the feature branch. The existing Express resolver authorizes
+each request; `AI_POLICY_ADMIN_ENABLED` defaults to false. Task 6 adds the
+typed web service contract but not an Admin page, which remains a frontend
+integration prerequisite before an administrator-facing release. Search,
+embeddings, and explanations are not part of Task 6.
 
 ## Task 7 — Embedding interface and filtered pgvector retrieval
 

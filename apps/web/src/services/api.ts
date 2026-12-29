@@ -27,6 +27,7 @@ export async function api<T>(
   options: {
     method?: string;
     body?: unknown;
+    rawBody?: BodyInit;
     signal?: AbortSignal;
     authenticated?: boolean;
     headers?: Record<string, string>;
@@ -34,8 +35,10 @@ export async function api<T>(
   } = {},
 ): Promise<T> {
   let response: Response;
+  if (options.body !== undefined && options.rawBody !== undefined)
+    throw new TypeError("Use either a JSON body or a raw body.");
   try {
-    response = await fetch(`${options.baseUrl || base}${path}`, {
+    response = await fetch(`${options.baseUrl ?? base}${path}`, {
       method: options.method || "GET",
       headers: {
         Accept: "application/json",
@@ -51,9 +54,11 @@ export async function api<T>(
           ? { "X-CSRF-Token": csrfToken }
           : {}),
       },
-      ...(options.body === undefined
-        ? {}
-        : { body: JSON.stringify(options.body) }),
+      ...(options.rawBody !== undefined
+        ? { body: options.rawBody }
+        : options.body === undefined
+          ? {}
+          : { body: JSON.stringify(options.body) }),
       signal: options.signal,
       credentials: "same-origin",
       cache: "no-store",

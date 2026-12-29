@@ -5,25 +5,33 @@
 This review covers the policy-document ingestion, pgvector retrieval, and
 evidence explanation design in
 [`AI-PHASE-3-ARCHITECTURE.md`](AI-PHASE-3-ARCHITECTURE.md), including the
-Task 3 policy schema/lifecycle, Task 4 restricted parser worker, and Task 5
-deterministic chunking currently on `feature/ai-phase-3-implementation`. These
-Phase 3 changes are not merged or deployed. Task 4 implements parser and spool
-primitives; Task 5 implements source-mapped chunking and lease-fenced chunk
-persistence on the feature branch. Policy upload routes,
-parser-result persistence and orchestration, retrieval, citations, and provider
-integrations remain unimplemented. This review does not approve production
-data or a live provider.
+Task 3 policy schema/lifecycle, Task 4 restricted parser worker, Task 5
+deterministic chunking, and Task 6 Admin policy API currently on
+`feature/ai-phase-3-implementation`. These Phase 3 changes are not merged or
+deployed. Tasks 4–6 implement parser/spool, source-mapped chunking, bounded
+Admin upload and lifecycle routes, parser-result persistence, and orchestration
+on the feature branch. Retrieval, citations, and provider integrations remain
+unimplemented. This review does not approve production data or a live provider.
 
 **Disposition: Task 3 schema/lifecycle and Task 4 parser isolation are
 implemented on the feature branch and passed their targeted synthetic-data
-checks; Task 4 is committed and pushed. Task 5 chunking and persistence are
-implemented and passed targeted checks. Remaining Phase 3 tasks may proceed
-only under the recorded project-owner
-product baseline; the system is NOT READY for production policy data or live
+checks; Task 4 is committed and pushed. Task 5 chunking/persistence and Task 6
+Admin lifecycle routes are implemented and passed targeted checks. Remaining
+Phase 3 tasks may proceed only under the recorded owner product baseline; the
+system is NOT READY for production policy data or live
 provider use.** The baseline is in
 [`AI-POLICY-GOVERNANCE.md`](AI-POLICY-GOVERNANCE.md). It does not grant legal,
 privacy, DBA, or deployment approval. Task-specific security and database gates
 still apply. No Phase 3 feature may approve or reject a request.
+
+Task 6 review: every policy route re-resolves the Express session and requires
+current `ADMIN`; the feature flag defaults off. Uploads are bounded at Nginx
+and FastAPI, and parser output is accepted only under a live source/run/fence
+check. Admin lifecycle changes and audit events commit transactionally. The
+runtime role has no UPDATE privilege on immutable `policy_document`; document
+level concurrency uses transaction-scoped advisory locks. A UI integration and
+full Compose runtime smoke remain outstanding. Task 6 is code-reviewed and
+synthetic-test-verified, not production security approval.
 
 ## Existing controls and deployment prerequisite
 
@@ -49,8 +57,9 @@ Task 3 now adds revision `20261229_0003` and strict policy-domain models on the
 Phase 3 implementation branch. Fresh/repeat migrations and role-boundary tests
 passed on a disposable PostgreSQL 17 database. The branch changes do not
 provision or alter the existing Compose database, its volume, or local DSN
-files. The runtime still has no policy route or repository, and there is no
-document upload, parsing, retrieval, citation, or publication operation yet.
+files. Task 6 adds policy upload, review, publication, withdrawal, archive, and
+conflict-management routes. Retrieval, citations, and explanations remain
+unimplemented.
 
 The current AI resolver returns current roles but does not authorize a specific
 request. The fixed request-context operation is future work at

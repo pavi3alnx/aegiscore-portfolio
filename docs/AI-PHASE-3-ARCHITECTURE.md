@@ -12,9 +12,10 @@ database. Task 4's isolated parser worker and spool contracts are committed and
 pushed as `853c35a4d44fae2f78a0f539f135ee41704cd2d1`, and were verified with
 synthetic documents and an isolated Docker smoke. Task 5's deterministic
 chunker, lease-fenced chunk repository, and source-mapping migration are
-implemented and verified on the feature branch. Admin upload routes and
-worker-to-database orchestration are not yet implemented; retrieval and
-provider integrations remain future work.
+implemented and verified on the feature branch. Task 6's Admin-only policy
+routes, replay-safe lifecycle operations, extracted-unit persistence, and
+worker-to-database orchestration are implemented and verified on the feature
+branch. Retrieval, embeddings, and cited explanations remain future work.
 
 Phase 3 adds a governed policy-document catalogue, safe text extraction,
 versioned section chunks, an embedding interface, pgvector retrieval, and concise
@@ -66,10 +67,11 @@ deployment approvals remain distinct gates.
   migration tests exercise them only on disposable databases. The existing
   Compose database, named volume, and local data have not been changed. Prisma
   continues to own business models in `public`.
-- The running AI runtime still exposes only the Phase 2 conversation API and
-  deterministic `StubExtractor`/provider path. Task 3 adds strict policy-domain
-  Pydantic models, but no policy HTTP routes, repositories, parser, retrieval,
-  citations, or policy administration are wired into the runtime.
+- The running AI runtime exposes the Phase 2 conversation API and, on the
+  Phase 3 implementation branch, the Task 6 Admin-only policy lifecycle API.
+  The policy-admin feature flag defaults off. The synthetic provider remains
+  the only provider; retrieval, embeddings, citations, and requester/approver
+  policy explanations are not implemented yet.
 - Express has `REQUESTER`, `APPROVER`, and `ADMIN` roles and an append-only
   `AdminAuditEvent` for user-role replacement. That table requires a target user
   and its current action enum is role-specific, so it is not a suitable policy
@@ -182,8 +184,8 @@ checks. It has no network, database URL, provider credential, service
 credential, JWT secret, or mounted application source. The FastAPI service
 owns the spool and validates worker output before persisting it. Compose starts
 one worker with a single-job spool; it has no health dependency or HTTP API.
-Do not mount the Docker socket into FastAPI. The upload route and DB orchestration
-are future Task 6 integration work.
+Do not mount the Docker socket into FastAPI. Task 6 connects the bounded upload
+route to fenced DB orchestration and the existing worker spool.
 
 ### Admin document lifecycle
 
@@ -456,9 +458,9 @@ routine rollback.
    are 1,800 characters per chunk, 200 characters of overlap, 10,000 chunks,
    and 5 MiB of normalized text; deployments may lower but not raise compiled
    safety ceilings. PDF/DOCX text is NFC/LF normalized and mapped to exact
-   parser units; TXT keeps exact source character coordinates. The module and
-   repository are implemented, but upload-route orchestration, persisting the
-   PARSE result, and advancing from PARSE to CHUNK remain Task 6 work.
+   parser units; TXT keeps exact source character coordinates. Task 6 persists the
+   PARSE result in append-only `ai.policy_extracted_unit` rows, validates the live
+   PARSE lease and source fence, and advances through CHUNK before review.
    Duplicate delivery cannot create a second result for the same processing key.
 6. An administrator reviews the original and extracted text, completed chunks,
    audience and dates before publication. Only a successful transaction makes
@@ -496,15 +498,14 @@ under the pre-created spool root, reject symlinks/non-regular files, open with
 no-follow and exclusive-create flags where applicable, and verify the final
 resolved parent before use. Output is a bounded strict JSON envelope with the
 same run ID, policy-version ID, source digest, parser version, and fence; FastAPI
-validates all fields and must recheck the live DB lease before accepting it.
-That parser-result DB acceptance is not yet implemented. The implemented
-acknowledgement handshake writes an exact task/fence acknowledgement only after
+validates all fields and rechecks the live DB lease before accepting it. Task 6
+persists parser output only after this check. The acknowledgement handshake
+writes an exact task/fence acknowledgement only after
 the caller's durable decision; the worker removes its output, then FastAPI may
 remove its input and active lock after verified terminal cleanup. A stale fence
-or mismatched digest is rejected. Task 5 now verifies the live database lease
-when persisting chunks, but full parser-to-chunk lease recovery and worker
-orchestration remain Task 6 integration work. Recovery must check DB state
-before stale cleanup, never
+or mismatched digest is rejected. Task 5 verifies the live database lease when
+persisting chunks; Task 6 connects parse acceptance, recovery, and chunking to
+that fenced workflow. Recovery checks DB state before stale cleanup, never
 delete the immutable source version, and replay the same stage key with a new
 fence after expiry. Duplicate delivery reuses the existing task/result; only
 one worker-visible job is permitted.
@@ -552,27 +553,32 @@ retain final authority.
 
 ### API and UI integration
 
-Proposed FastAPI routes, all future Phase 3 work:
+Task 6 implements these fixed Admin routes. Every operation resolves a fresh
+Express session, requires the current `ADMIN` role, and returns `no-store`
+responses. State-changing operations use `X-Client-Request-ID`; version changes
+also require a quoted `If-Match` plus matching expected version in the body.
 
-| Route                                                                                     | Access and behavior                                                                                            |
-| ----------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `POST /ai/v1/admin/policies`                                                              | Fresh Express session, CSRF/Origin, current `ADMIN`; create one upload/version with a client replay ID.        |
-| `GET /ai/v1/admin/policies` and `GET /ai/v1/admin/policies/{id}/versions/{version}`       | `ADMIN` only; include draft/failed status and safe parser output for review.                                   |
-| `POST /ai/v1/admin/policies/{id}/versions/{version}/publish`                              | `ADMIN`; version precondition, effective interval check, transaction and append-only policy admin event.       |
-| `POST /ai/v1/admin/policies/{id}/versions/{version}/reject`                               | `ADMIN`; reject only an unpublished version with an expected version; append an event in the same transaction. |
-| `POST /ai/v1/admin/policies/{id}/versions/{version}/withdraw`                             | `ADMIN`; conditional transition and audit event.                                                               |
-| `PUT /ai/v1/admin/policies/{id}/versions/{version}/categories`                            | `ADMIN`; exact category strings and authoritative selection, with expected version and audit event.            |
-| `GET /ai/v1/admin/policy-conflicts` and `POST /ai/v1/admin/policy-conflicts/{id}/resolve` | `ADMIN`; inspect and resolve explicit category conflicts with rationale, version precondition and audit event. |
-| `POST /ai/v1/admin/policies/{id}/archive` and controlled deletion operation               | `ADMIN`; archive excludes new retrieval; deletion checks legal hold and retention gates.                       |
-| `GET /ai/v1/policies/search`                                                              | Disabled until a production audience is approved; then only current authorized published versions.             |
-| `POST /ai/v1/requests/{requestId}/policy-explanation`                                     | Fresh session plus future Express request-context authorization; returns advisory explanation/citations only.  |
+| Route                                                                                              | Access and behavior                                                                                                                          |
+| -------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /ai/v1/admin/policies`                                                                       | Bounded raw upload with supported media type and `X-Policy-Filename`; optional `documentId` plus `If-Match` creates a new immutable version. |
+| `GET /ai/v1/admin/policies` and `GET /ai/v1/admin/policies/{document_id}`                          | List documents or inspect document/version metadata and append-only policy-admin events.                                                     |
+| `GET /ai/v1/admin/policy-versions/{version_id}/processing`, `/extracted`, and `/chunks`            | Inspect processing state, extracted units, chunks, source mappings, digest, and review token.                                                |
+| `POST /ai/v1/admin/policy-versions/{version_id}/process`                                           | Start or replay fenced parser and chunk processing for an uploaded version.                                                                  |
+| `POST /ai/v1/admin/policy-versions/{version_id}/categories`                                        | Assign exact request categories and authoritative-source status.                                                                             |
+| `POST /ai/v1/admin/policy-versions/{version_id}/review`                                            | Explicitly approve or reject the exact version, digest, and review token.                                                                    |
+| `POST /ai/v1/admin/policy-versions/{version_id}/publish` and `/withdraw`                           | Conditionally publish or withdraw with audit event and effective interval validation.                                                        |
+| `POST /ai/v1/admin/policies/{document_id}/archive` and `/deletion-requests`                        | Archive or initiate a deletion request. Deletion is not physical deletion.                                                                   |
+| `GET /ai/v1/admin/policy-conflicts` and `POST /ai/v1/admin/policy-conflicts/{conflict_id}/resolve` | Inspect and resolve explicit conflicts with rationale and exact evidence references.                                                         |
+| `GET /ai/v1/policies/search`                                                                       | Disabled until a production audience is approved; only authorized published versions may be returned later.                                  |
+| `POST /ai/v1/requests/{requestId}/policy-explanation`                                              | Future request-context integration; advisory evidence only, with no approval action.                                                         |
 
 The API list is not permission to build a generic file, SQL or proxy endpoint.
 Use bounded schemas, request IDs for replay, `If-Match`/expected version for
-admin lifecycle operations, rate limits, no-store responses, sanitized errors,
-and full secret/content redaction. Add an admin policy page under existing
-role-protected navigation and a read-only evidence panel on authorized request
-detail/approval screens. Keep the manual request form and approval controls
+admin lifecycle operations, upload/rate limits, no-store responses, sanitized
+errors, and full secret/content redaction. The Admin UI remains a frontend
+integration prerequisite; add it under existing role-protected navigation and
+add a read-only evidence panel on authorized request detail/approval screens.
+Keep the manual request form and approval controls
 unchanged. The UI must distinguish evidence from explanation and never make an
 approval action on the user's behalf.
 

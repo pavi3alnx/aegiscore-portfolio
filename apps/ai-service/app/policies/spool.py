@@ -204,6 +204,28 @@ class ParserSpool:
         validate_task_result(task, result)
         return result
 
+    def current_task(self) -> ParserTask | None:
+        """Read the only staged task when recovering an expired parser lease."""
+
+        jobs = self._root_jobs(self.input_root)
+        if not jobs:
+            return None
+        if len(jobs) != 1:
+            raise ParserSpoolBusy("parser input contains multiple jobs")
+        run_id = next(iter(jobs))
+        manifest = self._regular_file(
+            self.input_root / run_id, "manifest.json", MAX_MANIFEST_BYTES
+        )
+        task = ParserTask.model_validate_json(manifest, strict=True)
+        if str(task.run_id) != run_id:
+            raise RuntimeError("parser task does not match its spool directory")
+        return task
+
+    def has_output(self, run_id: uuid.UUID) -> bool:
+        """Check whether a worker-owned output directory still needs cleanup."""
+
+        return str(run_id) in self._root_jobs(self.output_root)
+
     def acknowledge(
         self,
         task: ParserTask,

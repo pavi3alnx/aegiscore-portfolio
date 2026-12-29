@@ -134,6 +134,9 @@ services:
       context: apps/ai-service
     environment:
       AI_PROVIDER: stub
+      AI_POLICY_ADMIN_ENABLED: ${AI_POLICY_ADMIN_ENABLED:-false}
+      AI_POLICY_UPLOAD_MAX_BYTES: ${AI_POLICY_UPLOAD_MAX_BYTES:-20971520}
+      AI_POLICY_UPLOADS_PER_HOUR: ${AI_POLICY_UPLOADS_PER_HOUR:-10}
       AI_DATABASE_URL_FILE: /run/secrets/aegiscore_ai_runtime_database_url
       AI_EXPRESS_RESOLVER_ORIGIN: https://aegiscore-api-internal:3443
       AI_EXPRESS_RESOLVER_CA_FILE: /run/secrets/aegiscore_internal_ca_bundle
