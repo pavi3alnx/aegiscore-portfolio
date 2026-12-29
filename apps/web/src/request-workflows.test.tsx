@@ -226,6 +226,80 @@ describe("requester workspace", () => {
       screen.queryByRole("button", { name: "Approve" }),
     ).not.toBeInTheDocument();
   });
+  it("shows cited policy evidence in a read-only panel", async () => {
+    fetchMock.mockResolvedValueOnce(response(history())).mockResolvedValueOnce(
+      response({
+        runId: "run-one",
+        status: "supported",
+        advisory: true,
+        findings: [
+          {
+            text: "Travel expenses require a receipt.",
+            citation: {
+              documentId: "policy-one",
+              documentTitle: "Travel policy",
+              policyVersionId: "version-one",
+              policyVersion: 2,
+              sourceSha256: "a".repeat(64),
+              chunkId: "chunk-one",
+              chunkSha256: "b".repeat(64),
+              section: "Receipts",
+              pageStart: 3,
+              pageEnd: 3,
+              snippet: "Travel expenses require a receipt.",
+            },
+          },
+        ],
+      }),
+    );
+    mount(<RequestDetailsPage />, "/requests/request-one");
+    const u = userEvent.setup();
+    await u.click(
+      await screen.findByRole("button", { name: "View policy evidence" }),
+    );
+    expect(
+      await screen.findByText("Travel expenses require a receipt."),
+    ).toBeVisible();
+    expect(screen.getByText("Travel policy")).toBeVisible();
+    expect(screen.getByText("Receipts")).toBeVisible();
+    expect(screen.getByText("Exact cited source excerpt")).toBeVisible();
+    expect(
+      screen.getByText(
+        "Synthetic retrieval does not produce a calibrated confidence score.",
+      ),
+    ).toBeVisible();
+    expect(screen.getByText("3")).toBeVisible();
+    expect(
+      screen.getByText(/does not approve or reject the request/i),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Approve" }),
+    ).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      "/ai/v1/requests/request-one/policy-explanation",
+    );
+    expect(fetchMock.mock.calls[1][1].method).toBe("POST");
+    expect(fetchMock.mock.calls[1][1].body).toBeUndefined();
+  });
+
+  it.each([
+    [
+      "insufficient_evidence",
+      "No matching published policy evidence was found.",
+    ],
+    ["conflicting_sources", "Conflicting published policy sources were found."],
+  ])("renders the %s policy state", async (status, label) => {
+    fetchMock
+      .mockResolvedValueOnce(response(history()))
+      .mockResolvedValueOnce(
+        response({ runId: "run-two", status, advisory: true, findings: [] }),
+      );
+    mount(<RequestDetailsPage />, "/requests/request-one");
+    await userEvent.click(
+      await screen.findByRole("button", { name: "View policy evidence" }),
+    );
+    expect(await screen.findByRole("status")).toHaveTextContent(label);
+  });
 });
 describe("approver workspace", () => {
   it("shows inbox loading, records and empty state after refresh", async () => {

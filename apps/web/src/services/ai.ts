@@ -102,6 +102,30 @@ export interface ConfirmResponse {
   httpStatus?: number;
 }
 
+export type PolicyExplanationStatus =
+  "supported" | "insufficient_evidence" | "conflicting_sources";
+
+export interface PolicyExplanationCitation {
+  documentId: string;
+  documentTitle: string;
+  policyVersionId: string;
+  policyVersion: number;
+  sourceSha256: string;
+  chunkId: string;
+  chunkSha256: string;
+  section: string;
+  pageStart: number | null;
+  pageEnd: number | null;
+  snippet: string;
+}
+
+export interface PolicyExplanation {
+  runId: string;
+  status: PolicyExplanationStatus;
+  advisory: true;
+  findings: { text: string; citation: PolicyExplanationCitation }[];
+}
+
 function aiApi<T>(path: string, options: Parameters<typeof api<T>>[1] = {}) {
   return api<T>(path, { ...options, baseUrl: "/ai/v1" });
 }
@@ -175,4 +199,10 @@ export const cancelConversation = (
       body: { expectedRowVersion },
       headers: { "X-Client-Request-ID": clientRequestId },
     },
+  );
+
+export const getPolicyExplanation = (requestId: string) =>
+  aiApi<PolicyExplanation>(
+    `/requests/${encodeURIComponent(requestId)}/policy-explanation`,
+    { method: "POST" },
   );

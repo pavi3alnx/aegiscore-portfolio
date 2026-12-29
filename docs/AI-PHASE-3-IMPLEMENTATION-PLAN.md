@@ -34,8 +34,11 @@ deterministic chunking, source-unit mapping, and lease-fenced chunk persistence.
 Task 6 adds Admin-only routes, immutable parser-unit persistence, parse-to-chunk
 orchestration, and policy lifecycle transactions; targeted AI, API, and web
 checks passed. Task 7 synthetic embedding persistence and SQL-scoped retrieval
-are implemented in the current worktree; the full AI unit, evaluation, and
-PostgreSQL 17 integration suite passed (115 tests).
+are committed and verified; its AI unit, evaluation, and PostgreSQL 17
+integration suite passed (115 tests). Task 8 adds the private request-context
+resolver, fixed synthetic-only extractive evidence route, citation persistence,
+and read-only request-detail UI. Its feature flag defaults off; production
+audience and evidence-retention approvals remain gates.
 
 Implementation order follows the dependency graph below. Task 1 decisions and
 Task 2's disposable database baseline are gates. Once they pass, parser
@@ -521,33 +524,48 @@ approval or trusting browser request data.
 tests; UI under `apps/web/src/features/policy/` and request/approval detail
 components; `apps/web/src/services/ai.ts`.
 
-**Dependencies:** Tasks 1, 6 and 7; approved explanation audience/citation
-policy and request-context decision. The exact Express operation is specified
-in Task 1 and implemented/tested here.
+**Dependencies:** Tasks 1, 6 and 7; the request-context decision is implemented
+as a fixed Express operation. Production audience/citation and evidence
+retention approvals remain deployment gates. The implemented feature is
+disabled by default and limited to the synthetic audience.
 
-**Implementation details:** Implement the fixed private Express
+**Implemented contract:** The fixed private Express
 `POST /internal/v1/requests/policy-context` operation. Its body contains only
 `requestId`; the AI client forwards the original `__Host-aegiscore` cookie,
 exact Origin, CSRF token, correlation ID and existing service ID/key-ID/
 credential headers over verified internal TLS. Express authenticates and
-authorizes the request, then returns only `requestId`, request version/status,
+authorizes the request, then returns only `requestId`, version/status,
 UTC `submittedAt`, type, category, reason, caller flags, and
 `validUntil <= now + 30 seconds`. FastAPI uses it in memory for one operation,
 never caches or persists the context, and rejects it after expiry. Express uses
 exactly the existing request-history predicate: requester, current ADMIN, or
 current APPROVER assigned to the request. It distinguishes current active-stage
 assignment from historical assignment and preserves existing closed-request
-history access. This future endpoint does not exist yet and must be tested to
-prove it does not broaden access. `submittedAt` is the approved policy date;
-amount is omitted unless separately approved. No AI-service Prisma access.
-The Phase 3 stub returns deterministic extractive claims or
-insufficient/conflicting-evidence state with exact citations. UI cites
-document/version/section/pages and labels explanation advisory.
+history access. FastAPI first calls the existing session operation to obtain
+the opaque actor ID for operational metadata, then calls the request-context
+operation; both calls verify the same original cookie and current session.
+`submittedAt` is the approved policy date; amount is never returned or searched.
+No AI-service Prisma access. The route uses server-derived type/category/reason,
+the fixed `synthetic-task8` audience and Express `submittedAt` for retrieval.
+It returns exact retrieved snippets with document/version/hash/section/page
+citations and supported/insufficient/conflicting status. It does not generate
+paraphrases, scores, confidence, a model recommendation or a decision action.
+`AI_POLICY_EXPLANATIONS_ENABLED` defaults to false.
 
-**Security requirements:** Validate every claim against exact retrieved chunks;
-each claim has one or more authorized citations. If evidence is absent, return
-insufficient evidence. If a conflict is detected among retrieved candidates,
-return that state and cite the conflicting candidates.
+Migration `20261230_0007` adds `ai.policy_explanation_run` with only opaque actor
+ID, result status and creation time. `policy_answer_evidence` now has exactly
+one owner reference: existing conversational `run_id` or new
+`explanation_run_id`. Explanation citations persist immutable policy version,
+chunk ID/hash and UTC retrieval time. Neither request ID nor request facts,
+query, output text, prompt or vector are persisted. Runtime permissions are
+schema-local and limited to SELECT/INSERT; no browser evidence-read endpoint
+exists. Production evidence remains disabled until retention and legal-hold
+decisions are approved.
+
+**Security requirements:** Validate each exact snippet against the exact
+authorized retrieved chunk, version, source hash and chunk hash. If evidence is
+absent, return insufficient evidence. If a conflict is detected among
+retrieved candidates, return that state and cite the conflicting candidates.
 Do not provide chain-of-thought, model prompt, broad full-text export, approval
 recommendation, or decision action. Escaping only; no rendered document HTML.
 
@@ -556,8 +574,10 @@ section and a persisted answer-evidence row with exact version/chunk IDs and UTC
 retrieval time. Express request-context authorization exactly matches existing
 request-history visibility; forged fields/roles and expired context are denied.
 Historical assignments and closed requests retain the behavior of
-`requestHistory`. Withdrawal is reflected in later searches.
-Existing approval and manual request controls remain unchanged.
+`requestHistory`. Withdrawal is reflected in later searches. The response is
+advisory and exact/extractive. Existing approval and manual request controls
+remain unchanged. The feature defaults off and no production audience is
+enabled.
 
 **Required tests:** Requester/assigned-approver/admin visibility; current vs
 historical assignment; closed-request behavior; unauthorized request ID; exact

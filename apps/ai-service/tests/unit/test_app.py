@@ -60,6 +60,7 @@ async def test_health_routes_and_authenticated_ai_routes_are_exposed() -> None:
         "/ai/v1/admin/policies/{document_id}/deletion-requests",
         "/ai/v1/admin/policy-conflicts",
         "/ai/v1/admin/policy-conflicts/{conflict_id}/resolve",
+        "/ai/v1/requests/{request_id}/policy-explanation",
     } == paths
 
     transport = httpx.ASGITransport(app=app)

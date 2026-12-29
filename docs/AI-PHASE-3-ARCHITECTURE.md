@@ -16,9 +16,12 @@ implemented and verified on the feature branch. Task 6's Admin-only policy
 routes, replay-safe lifecycle operations, extracted-unit persistence, and
 worker-to-database orchestration are implemented and verified on the feature
 branch. Task 7's deterministic synthetic embedding persistence and SQL-scoped
-retrieval mechanics are implemented in the current worktree and passed the
-115-test AI suite on disposable PostgreSQL 17. A public request-context search
-path, persisted answer citations, and explanation generation remain future work.
+retrieval mechanics are committed and verified on disposable PostgreSQL 17.
+Task 8 adds the fixed Express policy-context resolver, provider-free extractive
+evidence endpoint, citation persistence, and read-only request-detail panel.
+Request-specific explanations remain disabled by default and are restricted to
+the fixed synthetic audience until production audience and evidence-retention
+approvals are complete.
 
 Phase 3 adds a governed policy-document catalogue, safe text extraction,
 versioned section chunks, an embedding interface, pgvector retrieval, and concise
@@ -109,8 +112,8 @@ audience is approved. An administrator can inspect unpublished versions.
 
 The existing private Express operation
 `POST /internal/v1/session/resolve` authenticates a browser session but does not
-authorize access to a particular request. The following separate fixed
-operation is a future requirement and does not exist today:
+authorize access to a particular request. Task 8 implements a second fixed
+operation:
 
 `POST /internal/v1/requests/policy-context` on the existing private TLS
 resolver listener. Its body is exactly `{ "requestId": "<UUID>" }`. FastAPI
@@ -125,17 +128,17 @@ predicate in Express before returning this allowlisted response shape:
 ```json
 {
   "requestId": "<UUID>",
-  "requestVersion": 1,
+  "version": 1,
   "status": "PENDING",
   "submittedAt": "<UTC timestamp>",
   "type": "EXPENSE",
   "category": "<string>",
   "reason": "<string>",
   "caller": {
-    "isRequester": false,
-    "isAdmin": false,
-    "isCurrentAssignedApprover": false,
-    "hasHistoricalAssignment": false
+    "requester": false,
+    "administrator": false,
+    "currentAssignedApprover": false,
+    "historicalAssignment": false
   },
   "validUntil": "<UTC timestamp no more than 30 seconds away>"
 }
@@ -150,9 +153,13 @@ remain allowed exactly where the existing history route allows them. This
 preserves current behavior and adds no visibility. Amount is omitted until its
 need for retrieval is approved. Express returns `Cache-Control: no-store`;
 FastAPI holds this context only in memory for one operation and rejects it after
-`validUntil`. Express `Request.submittedAt` is the product-approved effective
-policy `as_of` timestamp. The new route and its tests are future implementation
-requirements; the operation does not exist in the current source.
+`validUntil`. FastAPI first resolves the same cookie through the existing
+session operation to obtain the opaque actor ID for operational metadata, then
+calls the request-context operation with that original cookie. The second call
+repeats Express authentication and request authorization. The request context
+contains no caller ID and is held only in memory until its short expiry.
+Express `Request.submittedAt` is the product-approved effective policy `as_of`
+timestamp.
 
 If policy documents need narrower audiences than the current role model
 supports, generic search and production ingestion stay off until Express can
@@ -302,7 +309,8 @@ chunk, embedding, or document relations to Prisma's `public` business models.
 | `ai.policy_chunk`               | Immutable chunk ID, version ID, source digest, and exact `CHUNK` run/fencing token, plus ordinal, normalized section path, page range, parser-unit kind/range, TXT character offsets when applicable, text and text hash. Unique `(version_id, ordinal)` and indexes by version/section. |
 | `ai.embedding_profile`          | Non-secret model/provider label, immutable model version, dimensions and distance metric. No credentials. A profile change creates a new identity.                                                                                                                                       |
 | `ai.policy_chunk_embedding`     | Version/chunk/profile IDs, `vector(8)` synthetic vector, source and chunk hashes, and the exact embedding-run ID/fencing token. Unique `(chunk_id, profile_id, chunk_sha256)`.                                                                                                           |
-| `ai.policy_answer_evidence`     | Persisted bounded reference from an answer/run to exact chunk/version IDs, content hash, and UTC retrieval timestamp; never a duplicate policy body.                                                                                                                                     |
+| `ai.policy_explanation_run`     | Append-only request-explanation actor, outcome and creation time. It contains no request ID, request facts, prompt, query or output text.                                                                                                                                                |
+| `ai.policy_answer_evidence`     | Persisted bounded reference to either a conversational AI run or an explanation run, plus exact chunk/version IDs, content hash, and UTC retrieval timestamp; never a duplicate policy body.                                                                                             |
 | `ai.policy_admin_event`         | Append-only upload/review/category/authority/publish/withdraw/archive/deletion/conflict-resolution actor, action, document/version IDs, hashes and metadata; no full document text.                                                                                                      |
 
 Phase 3 uses exactly one immutable, non-semantic `synthetic-v1` profile with
@@ -316,16 +324,18 @@ justify it; use a profile-specific index and repeat all authorization-filter
 and recall tests. Always filter publication state, effective interval, audience,
 and profile/version in SQL before returning candidates.
 
-`policy_answer_evidence` is persisted for traceability as `(run_id,
-policy_version_id, chunk_id, chunk_sha256, retrieved_at)` with UTC `timestamptz`
-and a uniqueness constraint on `(run_id, chunk_id)`. It stores no chunk text,
-full query, prompt, score, or vector. Access is through an owner-scoped AI
-service method after fresh Express authorization; admins may inspect only
-authorized policy administration metadata. Retention/deletion duration and
-legal-hold behavior require policy-owner approval. Do not collect production
-answers until that decision is approved. This record is AI operational evidence,
-not an Express business audit event and not tamper-resistant against a database
-superuser.
+`policy_answer_evidence` references exactly one of a conversational `run_id` or
+`explanation_run_id`; citations are unique per owning run and chunk. Each row
+stores the immutable version ID, chunk ID/hash and UTC `retrieved_at`, not chunk
+text, full query, prompt, score or vector. `policy_explanation_run` stores only
+an actor ID, outcome and creation time; it deliberately has no request ID or
+request facts. No browser endpoint reads persisted evidence. The current
+response carries the validated exact snippets from the live authorized retrieval.
+Runtime access is limited to the AI service. Retention/deletion duration and
+legal-hold behavior require policy-owner approval. Production explanations stay
+disabled until that decision is approved. These records are AI operational
+evidence, not Express business audit events and not tamper-resistant against a
+database superuser.
 
 The current Compose database is PostgreSQL 17 Alpine with the existing
 persistent volume. The verified Linux AMD64 manifest for
@@ -538,18 +548,19 @@ category, `PUBLISHED`, and `effective_from <= as_of < effective_until` (with a n
 applies configured top-k, per-document, and context-byte caps. Never load all
 policy text and filter it in application memory.
 
-Return a typed response with a short answer, an explicit `supported`,
-`insufficient_evidence`, or `conflicting_sources` state, and a list of claims.
-Every nontrivial claim cites at least one exact source: document ID/title,
+Return a typed response with an explicit `supported`,
+`insufficient_evidence`, or `conflicting_sources` state and a bounded list of
+exact retrieved evidence snippets. Phase 3 does not generate paraphrased claims
+or an approval recommendation. Each snippet cites its exact source: document ID/title,
 immutable version number and SHA-256, section path, page range where available,
 and chunk/evidence ID. The service validates every citation against the exact
 retrieved, authorized version and source text. A quote is copied from the stored
 chunk and bounded; it is not synthesized. Do not expose chain-of-thought,
 internal prompts, hidden scores, or unrestricted source text.
 
-The stub path can return a deterministic extractive explanation and citations
-for synthetic test passages, or `insufficient_evidence`; no live generator is
-called. A `conflicting_sources` result means a conflict is known among the
+The Phase 3 implementation returns deterministic extracted evidence snippets
+and citations for the fixed synthetic audience, or `insufficient_evidence`;
+no live generator is called. A `conflicting_sources` result means a conflict is known among the
 authorized candidates actually retrieved and both are cited. Top-k retrieval
 cannot prove that no other conflicting policy exists. Never report “no
 conflict” or “all applicable policies agree” from a bounded result set. The
@@ -578,17 +589,16 @@ also require a quoted `If-Match` plus matching expected version in the body.
 | `POST /ai/v1/admin/policies/{document_id}/archive` and `/deletion-requests`                        | Archive or initiate a deletion request. Deletion is not physical deletion.                                                                   |
 | `GET /ai/v1/admin/policy-conflicts` and `POST /ai/v1/admin/policy-conflicts/{conflict_id}/resolve` | Inspect and resolve explicit conflicts with rationale and exact evidence references.                                                         |
 | `GET /ai/v1/policies/search`                                                                       | Disabled until a production audience is approved; only authorized published versions may be returned later.                                  |
-| `POST /ai/v1/requests/{requestId}/policy-explanation`                                              | Future request-context integration; advisory evidence only, with no approval action.                                                         |
+| `POST /ai/v1/requests/{requestId}/policy-explanation`                                              | Implemented, disabled by default; uses private Express context and returns advisory synthetic evidence only.                                 |
 
 The API list is not permission to build a generic file, SQL or proxy endpoint.
 Use bounded schemas, request IDs for replay, `If-Match`/expected version for
 admin lifecycle operations, upload/rate limits, no-store responses, sanitized
 errors, and full secret/content redaction. The Admin UI remains a frontend
-integration prerequisite; add it under existing role-protected navigation and
-add a read-only evidence panel on authorized request detail/approval screens.
-Keep the manual request form and approval controls
-unchanged. The UI must distinguish evidence from explanation and never make an
-approval action on the user's behalf.
+integration prerequisite. The read-only evidence panel is present on authorized
+request detail/approval screens; manual request creation and approval controls
+remain unchanged. The UI distinguishes cited evidence from decisions and never
+makes an approval action on the user's behalf.
 
 ## Failure behavior and operations
 

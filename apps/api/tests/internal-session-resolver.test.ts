@@ -147,7 +147,174 @@ test("private session resolver enforces the service and cookie trust contract", 
       .post("/internal/v1/session/resolve")
       .set(serviceHeaders())
       .expect(404);
+    await request(createApp(prisma, authConfig))
+      .post("/internal/v1/requests/policy-context")
+      .set(serviceHeaders())
+      .expect(404);
   });
+
+  await t.test(
+    "policy context matches request-history visibility and returns only bounded request facts",
+    async () => {
+      const requestRow = await prisma.request.findFirstOrThrow({
+        where: { requesterId: user.id },
+        orderBy: { submittedAt: "asc" },
+        select: {
+          id: true,
+          version: true,
+          status: true,
+          type: true,
+          category: true,
+          reason: true,
+          submittedAt: true,
+          assignments: { select: { approverId: true, stage: true } },
+        },
+      });
+      const session = cookieFor(user.id);
+      const response = await request(resolver())
+        .post("/internal/v1/requests/policy-context")
+        .set(serviceHeaders())
+        .set("Cookie", session.cookie)
+        .set("Origin", authConfig.webOrigin)
+        .set("X-CSRF-Token", session.csrf)
+        .send({ requestId: requestRow.id })
+        .expect(200);
+      assert.deepEqual(response.body, {
+        requestId: requestRow.id,
+        version: requestRow.version,
+        status: requestRow.status,
+        submittedAt: requestRow.submittedAt.toISOString(),
+        type: requestRow.type,
+        category: requestRow.category,
+        reason: requestRow.reason,
+        caller: {
+          requester: true,
+          administrator: false,
+          currentAssignedApprover: false,
+          historicalAssignment: false,
+        },
+        validUntil: response.body.validUntil,
+      });
+      const validUntil = Date.parse(response.body.validUntil);
+      assert(Number.isFinite(validUntil));
+      assert(validUntil > Date.now());
+      assert(validUntil <= Date.now() + 30_000);
+      assert.equal("amount" in response.body, false);
+      assert.equal(response.headers["cache-control"], "no-store");
+    },
+  );
+
+  await t.test(
+    "assigned approvers retain current and historical request visibility",
+    async () => {
+      const requestRow = await prisma.request.findFirstOrThrow({
+        where: { assignments: { some: {} } },
+        orderBy: { submittedAt: "asc" },
+        select: {
+          id: true,
+          status: true,
+          activeStage: true,
+          assignments: { select: { approverId: true, stage: true } },
+        },
+      });
+      const assignment = requestRow.assignments[0]!;
+      const approver = await prisma.user.findUniqueOrThrow({
+        where: { id: assignment.approverId },
+      });
+      const session = cookieFor(approver.id);
+      const response = await request(resolver())
+        .post("/internal/v1/requests/policy-context")
+        .set(serviceHeaders())
+        .set("Cookie", session.cookie)
+        .set("Origin", authConfig.webOrigin)
+        .set("X-CSRF-Token", session.csrf)
+        .send({ requestId: requestRow.id })
+        .expect(200);
+      assert.equal(
+        response.body.caller.currentAssignedApprover,
+        Boolean(
+          requestRow.status === "PENDING" &&
+          requestRow.activeStage === assignment.stage,
+        ),
+      );
+      assert.equal(
+        response.body.caller.historicalAssignment,
+        !response.body.caller.currentAssignedApprover,
+      );
+
+      const closedRequest = await prisma.request.findFirst({
+        where: { status: "REJECTED", assignments: { some: {} } },
+        orderBy: { submittedAt: "asc" },
+        select: { id: true, assignments: { select: { approverId: true } } },
+      });
+      if (closedRequest) {
+        const priorApprover = await prisma.user.findUniqueOrThrow({
+          where: { id: closedRequest.assignments[0]!.approverId },
+        });
+        const priorSession = cookieFor(priorApprover.id);
+        const historical = await request(resolver())
+          .post("/internal/v1/requests/policy-context")
+          .set(serviceHeaders())
+          .set("Cookie", priorSession.cookie)
+          .set("Origin", authConfig.webOrigin)
+          .set("X-CSRF-Token", priorSession.csrf)
+          .send({ requestId: closedRequest.id })
+          .expect(200);
+        assert.equal(historical.body.status, "REJECTED");
+        assert.equal(historical.body.caller.currentAssignedApprover, false);
+        assert.equal(historical.body.caller.historicalAssignment, true);
+      }
+    },
+  );
+
+  await t.test(
+    "admins can resolve context and unauthorized or forged context is rejected",
+    async () => {
+      const admin = await prisma.user.findUniqueOrThrow({
+        where: { email: "admin@aegiscore.example" },
+      });
+      const outsider = await prisma.user.findUniqueOrThrow({
+        where: { email: "approver-two@aegiscore.example" },
+      });
+      const requestRow = await prisma.request.findFirstOrThrow({
+        where: {
+          requesterId: user.id,
+          assignments: { none: { approverId: outsider.id } },
+        },
+        select: { id: true },
+      });
+      const adminSession = cookieFor(admin.id);
+      const adminResponse = await request(resolver())
+        .post("/internal/v1/requests/policy-context")
+        .set(serviceHeaders())
+        .set("Cookie", adminSession.cookie)
+        .set("Origin", authConfig.webOrigin)
+        .set("X-CSRF-Token", adminSession.csrf)
+        .send({ requestId: requestRow.id })
+        .expect(200);
+      assert.equal(adminResponse.body.caller.administrator, true);
+
+      const outsiderSession = cookieFor(outsider.id);
+      await request(resolver())
+        .post("/internal/v1/requests/policy-context")
+        .set(serviceHeaders())
+        .set("Cookie", outsiderSession.cookie)
+        .set("Origin", authConfig.webOrigin)
+        .set("X-CSRF-Token", outsiderSession.csrf)
+        .send({ requestId: requestRow.id })
+        .expect(404);
+
+      const forgedSession = cookieFor(user.id);
+      await request(resolver())
+        .post("/internal/v1/requests/policy-context")
+        .set(serviceHeaders())
+        .set("Cookie", forgedSession.cookie)
+        .set("Origin", authConfig.webOrigin)
+        .set("X-CSRF-Token", forgedSession.csrf)
+        .send({ requestId: requestRow.id, amount: "1", roles: ["ADMIN"] })
+        .expect(400);
+    },
+  );
 
   await t.test(
     "runtime credential files and bounded rotation configuration are validated",

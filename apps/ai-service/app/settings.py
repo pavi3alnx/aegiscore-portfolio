@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     run_lease_seconds: int = Field(default=30, ge=5, le=300)
     max_extraction_attempts: int = Field(default=2, ge=1, le=3)
     policy_admin_enabled: bool = False
+    policy_explanations_enabled: bool = False
     policy_upload_max_bytes: int = Field(
         default=20 * 1024 * 1024, ge=1024, le=20 * 1024 * 1024
     )

@@ -6,15 +6,16 @@ This review covers the policy-document ingestion, pgvector retrieval, and
 evidence explanation design in
 [`AI-PHASE-3-ARCHITECTURE.md`](AI-PHASE-3-ARCHITECTURE.md), including the
 Task 3 policy schema/lifecycle, Task 4 restricted parser worker, Task 5
-deterministic chunking, Task 6 Admin policy API, and Task 7 synthetic embedding
-and scoped retrieval mechanics currently on
+deterministic chunking, Task 6 Admin policy API, Task 7 synthetic embedding
+and scoped retrieval, and Task 8 cited explanations currently on
 `feature/ai-phase-3-implementation`. These Phase 3 changes are not merged or
 deployed. Tasks 4–6 implement parser/spool, source-mapped chunking, bounded
 Admin upload and lifecycle routes, parser-result persistence, and orchestration
 on the feature branch. Task 7's internal retrieval and citation result
-mechanics are implemented and passed the 115-test AI suite on disposable
-PostgreSQL 17. There is not yet a request-context retrieval API, persisted
-answer-citation path, or explanation generation. Live provider integrations
+mechanics passed the AI suite on disposable PostgreSQL 17. Task 8 implements
+the private request-context operation, deterministic extractive endpoint,
+persisted citation references, and read-only UI. Explanations are disabled by
+default and restricted to the synthetic audience. Live provider integrations
 remain out of scope. This review does not approve production data or a live
 provider.
 
@@ -23,7 +24,8 @@ implemented on the feature branch and passed their targeted synthetic-data
 checks; Task 4 is committed and pushed. Task 5 chunking/persistence and Task 6
 Admin lifecycle routes are committed and passed targeted checks. Task 7's
 provider-free embedding and filtered retrieval mechanics passed the complete AI
-unit/evaluation/integration suite. Remaining
+unit/evaluation/integration suite. Task 8 passed focused request-context,
+citation, UI and disposable PostgreSQL 17 checks. Remaining
 Phase 3 tasks may proceed only under the recorded owner product baseline; the
 system is NOT READY for production policy data or live
 provider use.** The baseline is in
@@ -36,9 +38,10 @@ current `ADMIN`; the feature flag defaults off. Uploads are bounded at Nginx
 and FastAPI, and parser output is accepted only under a live source/run/fence
 check. Admin lifecycle changes and audit events commit transactionally. The
 runtime role has no UPDATE privilege on immutable `policy_document`; document
-level concurrency uses transaction-scoped advisory locks. A UI integration and
-full Compose runtime smoke remain outstanding. Task 6 is code-reviewed and
-synthetic-test-verified, not production security approval.
+level concurrency uses transaction-scoped advisory locks. Task 8 adds the
+read-only request-detail evidence UI. Full Compose runtime smoke remains
+outstanding. Task 6 is code-reviewed and synthetic-test-verified, not
+production security approval.
 
 ## Existing controls and deployment prerequisite
 
@@ -66,16 +69,16 @@ passed on a disposable PostgreSQL 17 database. The branch changes do not
 provision or alter the existing Compose database, its volume, or local DSN
 files. Task 6 adds policy upload, review, publication, withdrawal, archive, and
 conflict-management routes. Task 7 provides internal retrieval and citation
-result objects, but there is no request-context API, persisted answer-evidence
-path, or explanation generation.
+result objects. Task 8 adds request-context resolution, extractive response
+generation and persisted answer-evidence references.
 
 The current AI resolver returns current roles but does not authorize a specific
-request. The fixed request-context operation is future work at
-`POST /internal/v1/requests/policy-context`; it is not present in Express. Its
-body must contain only a request ID, with original cookie/Origin/CSRF and
-service-authenticated internal TLS. Express must enforce request visibility and
-return the minimal allowlisted context with a maximum 30-second validity. The
-new operation must use exactly the existing `requestHistory` predicate:
+request. Task 8 adds the fixed operation
+`POST /internal/v1/requests/policy-context`. Its body contains only a request
+ID, with original cookie/Origin/CSRF and service-authenticated internal TLS.
+Express enforces request visibility and returns the minimal allowlisted context
+with a maximum 30-second validity. The operation uses exactly the existing
+`requestHistory` predicate:
 requester, current ADMIN, or current APPROVER assigned to the request. It must
 label current active-stage versus historical assignment and preserve the
 history route's closed-request behavior. This future endpoint must not broaden
@@ -88,8 +91,8 @@ access. Do not trust browser request fields or `requesterId`.
 | High     | Malicious or malformed PDF/DOCX exhausts CPU/memory/disk or attacks parser dependencies                | Separate non-root no-network worker; read-only root; bounded input/output spool, bytes/pages/decompression, CPU, memory, PIDs and time; strict PDF/DOCX/TXT allowlist; fail closed. Test malformed/encrypted/oversized/decompression-heavy files and worker crash.                                                        |
 | High     | Prompt injection in policy text makes a model disclose data, call tools or misstate policy             | Treat extracted content as untrusted quoted evidence; no shell, arbitrary HTTP, SQL, URL fetch or model-selected tools; narrow typed input/output; evidence validator; synthetic injection tests. Prompts are not a security control.                                                                                     |
 | High     | User retrieves unpublished or restricted policy text through query filters or vector ranking           | Express-derived current identity/role; server-controlled audience; SQL filters for published/effective/authorized versions before ranking; admin-only draft reads. Zero-tolerance cross-scope tests, including forged scope and IDs.                                                                                      |
-| High     | Approver forges request fields/ID and receives data or an explanation for a request they cannot access | Require fixed internal Express request-context resolution using the original cookie, Origin and CSRF plus service credential/TLS. Express checks exactly the existing request-history predicate and returns only an allowlisted projection. Endpoint is future work; no claims that it exists.                            |
-| High     | An unsupported explanation or citation causes an approval to rely on fabricated policy                 | Every claim must cite exact retrieved chunk, document version/hash, section and page range; deterministic validation; explicit insufficient/conflicting state; no answer from missing evidence. Human approval remains in Express. Zero tolerance for ungrounded accepted claims.                                         |
+| High     | Approver forges request fields/ID and receives data or an explanation for a request they cannot access | Fixed private Express context resolver using the original cookie, Origin and CSRF plus service credential/TLS. Express uses the request-history predicate; tests cover unauthorized IDs, roles and forged fields.                                                                                                         |
+| High     | An unsupported explanation or citation causes an approval to rely on fabricated policy                 | Task 8 returns exact retrieved snippets with document/version/hash/section/page citations, validates citations, and reports insufficient/conflicting evidence. Human approval remains in Express; no recommendation or decision action is returned. Zero tolerance for ungrounded accepted evidence.                      |
 | High     | pgvector extension installation gives Alembic or runtime superuser                                     | Pin/test the image; privileged DBA bootstrap only; the Phase 3 vector-dependent revision verifies extension schema/version and never creates, upgrades or drops it; runtime has no extension ownership or public business access. Negative privilege tests are release gates.                                             |
 | High     | Compose's automatic `ai-migrate upgrade head` races DBA extension bootstrap                            | Run the Phase 2 baseline explicitly before extension installation, then DBA bootstrap, then Phase 3 migration to head; full Compose startup is last. CI uses the same baseline/bootstrap/head order. Test the failure gate without granting Alembic superuser.                                                            |
 | High     | Admin publishes a version before reviewable chunks and source maps exist                               | Task 5 chunking completes before Task 6 final review/publication. Reject publication unless exact source digest, chunk hashes, and mappings are present.                                                                                                                                                                  |
@@ -140,10 +143,13 @@ access. Do not trust browser request fields or `requesterId`.
   privileges and negative tests. Policy admin events are append-only via
   privileges and trigger, but remain separate from Express's business audit
   and are not protected from a DB superuser.
-- `policy_answer_evidence` persists only run ID, policy-version ID, chunk ID,
-  chunk hash and UTC retrieval time; no body, prompt, vector or score. Owner-
-  scoped methods enforce access. Exact retention/deletion/legal-hold duration
-  is pending approval, so production answer evidence is disabled until set.
+- `policy_explanation_run` persists only an actor ID, result status and UTC
+  creation time. `policy_answer_evidence` links exactly one conversation run or
+  explanation run to exact version/chunk IDs, chunk hash and UTC retrieval time;
+  it contains no request ID, request facts, body, prompt, vector or score. No
+  browser evidence-read endpoint exists. Exact retention/deletion/legal-hold
+  duration is pending approval, so explanations stay disabled by default and
+  limited to the synthetic audience in tests.
 - Policy admin history is a dedicated append-only AI-schema record. It is not
   `AdminAuditEvent` and must not be described as tamper-resistant against a
   database superuser. AI operational run traces remain separate again.

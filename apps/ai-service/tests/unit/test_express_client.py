@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import socket
@@ -21,6 +22,7 @@ import pytest
 from app.auth.express_client import (
     ExpressResolverConfig,
     ExpressSessionResolver,
+    RequestContextNotFoundError,
     ResolverConfigurationError,
     ResolverProtocolError,
     ResolverUnavailableError,
@@ -259,6 +261,25 @@ def _success_payload() -> dict[str, object]:
         "roles": ["REQUESTER"],
         "sessionExpiresAt": (now + timedelta(minutes=15)).isoformat(),
         "validUntil": (now + timedelta(seconds=20)).isoformat(),
+    }
+
+
+def _policy_context_payload() -> dict[str, object]:
+    return {
+        "requestId": "00000000-0000-4000-8000-000000000002",
+        "version": 3,
+        "status": "PENDING",
+        "submittedAt": datetime.now(UTC).isoformat(),
+        "type": "EXPENSE",
+        "category": "Travel",
+        "reason": "Customer workshop travel",
+        "caller": {
+            "requester": True,
+            "administrator": False,
+            "currentAssignedApprover": False,
+            "historicalAssignment": False,
+        },
+        "validUntil": (datetime.now(UTC) + timedelta(seconds=20)).isoformat(),
     }
 
 
@@ -636,6 +657,108 @@ def test_runtime_configuration_uses_required_fixed_transport_settings(
         ExpressResolverConfig.from_environment(
             {**values, "AI_EXPRESS_RESOLVER_TIMEOUT_SECONDS": "6"}
         )
+
+
+def test_policy_context_uses_fixed_path_original_cookie_and_exact_body(
+    _test_certificates: _TestCertificates, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def run() -> None:
+        seen: list[httpx.Request] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(
+                200,
+                json=_policy_context_payload(),
+                headers={"Cache-Control": "no-store"},
+            )
+
+        resolver = ExpressSessionResolver(
+            _config(_test_certificates.directory, _test_certificates.ca),
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            result = await resolver.resolve_policy_context(
+                request_id=UUID("00000000-0000-4000-8000-000000000002"),
+                cookie_header=f"__Host-aegiscore={_SESSION_TOKEN}",
+                origin=_WEB_ORIGIN,
+                csrf_token=_CSRF_TOKEN,
+            )
+        finally:
+            await resolver.aclose()
+        assert result.version == 3
+        assert result.caller.requester
+        assert len(seen) == 1
+        sent = seen[0]
+        assert sent.url.path == "/internal/v1/requests/policy-context"
+        assert sent.headers["cookie"] == f"__Host-aegiscore={_SESSION_TOKEN}"
+        assert sent.headers["origin"] == _WEB_ORIGIN
+        assert sent.headers["x-csrf-token"] == _CSRF_TOKEN
+        assert json.loads(sent.content) == {
+            "requestId": "00000000-0000-4000-8000-000000000002"
+        }
+        assert "authorization" not in sent.headers
+        assert "x-aegis-user-id" not in sent.headers
+        assert _SESSION_TOKEN not in caplog.text
+        assert _CSRF_TOKEN not in caplog.text
+
+    import asyncio
+
+    asyncio.run(run())
+
+
+def test_policy_context_rejects_expiry_and_unavailable_access(
+    _test_certificates: _TestCertificates,
+) -> None:
+    async def run() -> None:
+        expired_payload = _policy_context_payload()
+        expired_payload["validUntil"] = (
+            datetime.now(UTC) - timedelta(seconds=1)
+        ).isoformat()
+
+        async def expired_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json=expired_payload,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        resolver = ExpressSessionResolver(
+            _config(_test_certificates.directory, _test_certificates.ca),
+            transport=httpx.MockTransport(expired_handler),
+        )
+        try:
+            with pytest.raises(ResolverProtocolError):
+                await resolver.resolve_policy_context(
+                    request_id=UUID("00000000-0000-4000-8000-000000000002"),
+                    cookie_header=f"__Host-aegiscore={_SESSION_TOKEN}",
+                    origin=_WEB_ORIGIN,
+                    csrf_token=_CSRF_TOKEN,
+                )
+        finally:
+            await resolver.aclose()
+
+        async def denied_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(404)
+
+        resolver = ExpressSessionResolver(
+            _config(_test_certificates.directory, _test_certificates.ca),
+            transport=httpx.MockTransport(denied_handler),
+        )
+        try:
+            with pytest.raises(RequestContextNotFoundError):
+                await resolver.resolve_policy_context(
+                    request_id=UUID("00000000-0000-4000-8000-000000000002"),
+                    cookie_header=f"__Host-aegiscore={_SESSION_TOKEN}",
+                    origin=_WEB_ORIGIN,
+                    csrf_token=_CSRF_TOKEN,
+                )
+        finally:
+            await resolver.aclose()
+
+    import asyncio
+
+    asyncio.run(run())
 
 
 def test_missing_or_invalid_runtime_credential_is_rejected(

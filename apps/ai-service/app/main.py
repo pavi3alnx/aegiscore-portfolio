@@ -73,6 +73,10 @@ from app.policies.admin_api import (
     build_policy_router,
     policy_failure_handler,
 )
+from app.policies.explanations import (
+    ExplanationFailure,
+    build_explanation_router,
+)
 from app.policies.ingestion import PolicyIngestionService
 from app.policies.spool import ParserSpool
 from app.settings import Settings, load_settings
@@ -318,12 +322,29 @@ def create_app(
     ) -> JSONResponse:
         return await policy_failure_handler(request, error)
 
+    @app.exception_handler(ExplanationFailure)
+    async def explanation_failure_handler(
+        _request: Request, error: ExplanationFailure
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=error.status,
+            content={"error": {"code": error.code, "message": error.message}},
+            headers={"Cache-Control": "no-store"},
+        )
+
     app.include_router(
         build_policy_router(
             settings=settings,
             resolve_session=resolve_session,
             get_connection=get_connection,
             get_processor=get_policy_processor,
+        )
+    )
+    app.include_router(
+        build_explanation_router(
+            settings=settings,
+            get_resolver=get_resolver,
+            get_connection=get_connection,
         )
     )
 

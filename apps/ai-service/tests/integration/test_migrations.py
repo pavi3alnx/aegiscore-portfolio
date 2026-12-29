@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Barrier
 from time import sleep
+from types import SimpleNamespace
 from typing import Any, cast
 from uuid import UUID, uuid4
 
@@ -38,6 +40,7 @@ from app.policies.retrieval import (
     RetrievalScope,
     RetrievalStatus,
 )
+from app.settings import Settings
 
 pytestmark = pytest.mark.integration
 
@@ -122,7 +125,7 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     command.upgrade(config, "head")
     runtime_privilege_granter()
     _assert_ai_schema_and_revision(
-        isolated_ai_test_database, public_tables_before, "20261229_0006"
+        isolated_ai_test_database, public_tables_before, "20261230_0007"
     )
     _assert_runtime_role_is_restricted(
         isolated_ai_test_roles, include_policy_tables=True
@@ -133,7 +136,7 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     # A second upgrade at head must be a safe no-op before downgrade coverage.
     command.upgrade(config, "head")
     _assert_ai_schema_and_revision(
-        isolated_ai_test_database, public_tables_before, "20261229_0006"
+        isolated_ai_test_database, public_tables_before, "20261230_0007"
     )
 
     # Exercise the prior-revision-to-head upgrade on the same disposable database.
@@ -148,7 +151,7 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     command.upgrade(config, "head")
     runtime_privilege_granter()
     _assert_ai_schema_and_revision(
-        isolated_ai_test_database, public_tables_before, "20261229_0006"
+        isolated_ai_test_database, public_tables_before, "20261230_0007"
     )
     _assert_runtime_role_is_restricted(
         isolated_ai_test_roles, include_policy_tables=True
@@ -161,11 +164,11 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     _exercise_embedding_and_retrieval(isolated_ai_test_roles)
     with pytest.raises(
         RuntimeError,
-        match="Refusing to remove persisted policy extraction units while rows exist",
+        match="Refusing to remove persisted policy explanation evidence",
     ):
         command.downgrade(config, "20261229_0003")
     _assert_ai_schema_and_revision(
-        isolated_ai_test_database, public_tables_before, "20261229_0006"
+        isolated_ai_test_database, public_tables_before, "20261230_0007"
     )
 
 
@@ -338,7 +341,7 @@ def _exercise_embedding_and_retrieval(roles: Any) -> None:
 
     actor_id = uuid4()
     category = f"task7-{uuid4().hex}"
-    audience = "synthetic-task7-audience"
+    audience = "synthetic-task8"
     now = datetime.now(UTC)
     scenarios: list[tuple[str, str, str, datetime, datetime | None, bool]] = [
         (
@@ -455,6 +458,98 @@ def _exercise_embedding_and_retrieval(roles: Any) -> None:
         assert exact.citations[0].source_sha256
         assert exact.citations[0].chunk_sha256
         assert exact.citations[0].section_path == "Test / concurrent"
+        # The endpoint uses a separate runtime connection, so make the synthetic
+        # admin-created fixtures visible before exercising its read path.
+        connection.commit()
+        explanation_actor = uuid4()
+        request_id = uuid4()
+
+        class TestResolver:
+            async def resolve_session(self, **_kwargs: str) -> SimpleNamespace:
+                return SimpleNamespace(user_id=explanation_actor)
+
+            async def resolve_policy_context(self, **kwargs: Any) -> SimpleNamespace:
+                assert kwargs["request_id"] == request_id
+                return SimpleNamespace(
+                    request_id=request_id,
+                    version=1,
+                    status="PENDING",
+                    submitted_at=now,
+                    request_type="EXPENSE",
+                    category=category,
+                    reason=scenarios[0][1],
+                    caller=SimpleNamespace(requester=True),
+                    valid_until=datetime.now(UTC) + timedelta(seconds=20),
+                )
+
+        from app.main import create_app
+
+        def explanation_connection() -> psycopg.Connection[Any]:
+            runtime_connection = psycopg.connect(roles.runtime_url)
+            assert_ai_test_database(runtime_connection)
+            runtime_connection.commit()
+            return runtime_connection
+
+        app = create_app(
+            Settings(provider="stub", policy_explanations_enabled=True),
+            resolver=TestResolver(),
+            connection_factory=explanation_connection,
+        )
+
+        async def request_explanation() -> dict[str, Any]:
+            import httpx
+
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                response = await client.post(
+                    f"/ai/v1/requests/{request_id}/policy-explanation",
+                    headers={
+                        "Cookie": "__Host-aegiscore=synthetic-session-token",
+                        "Origin": "https://portfolio.example",
+                        "X-CSRF-Token": "c" * 43,
+                    },
+                )
+            assert response.status_code == 200, response.text
+            assert response.headers["cache-control"] == "no-store"
+            return cast(dict[str, Any], response.json())
+
+        explanation = asyncio.run(request_explanation())
+        assert explanation["status"] == "supported"
+        assert explanation["advisory"] is True
+        assert explanation["findings"][0]["text"] == exact.citations[0].text
+        assert explanation["findings"][0]["citation"]["chunkId"] == str(
+            exact.citations[0].chunk_id
+        )
+        assert "amount" not in str(explanation).lower()
+        explanation_run_id = UUID(explanation["runId"])
+        evidence = connection.execute(
+            "SELECT run_id, explanation_run_id, policy_version_id, chunk_id, "
+            "chunk_sha256, retrieved_at FROM ai.policy_answer_evidence "
+            "WHERE explanation_run_id = %s",
+            (explanation_run_id,),
+        ).fetchone()
+        assert evidence is not None
+        assert evidence[0] is None
+        assert evidence[1] == explanation_run_id
+        assert evidence[2] == exact.citations[0].policy_version_id
+        assert evidence[3] == exact.citations[0].chunk_id
+        assert evidence[4].hex() == exact.citations[0].chunk_sha256
+        assert evidence[5].tzinfo is not None
+        explanation_run = connection.execute(
+            "SELECT actor_id, result_status FROM ai.policy_explanation_run "
+            "WHERE id = %s",
+            (explanation_run_id,),
+        ).fetchone()
+        assert explanation_run == (explanation_actor, "supported")
+        run_columns = {
+            row[0]
+            for row in connection.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = 'ai' AND table_name = 'policy_explanation_run'"
+            ).fetchall()
+        }
+        assert run_columns == {"id", "actor_id", "result_status", "created_at"}
 
         private_result = repository.retrieve(scenarios[2][1], scope)
         assert private_result.status == RetrievalStatus.INSUFFICIENT_EVIDENCE
@@ -797,6 +892,7 @@ def _assert_policy_schema_and_privileges(roles: Any) -> None:
         "policy_chunk",
         "policy_chunk_embedding",
         "policy_answer_evidence",
+        "policy_explanation_run",
         "policy_admin_event",
         "policy_extracted_unit",
     )
@@ -1748,6 +1844,7 @@ def _assert_runtime_role_is_restricted(
                     "policy_chunk",
                     "policy_chunk_embedding",
                     "policy_answer_evidence",
+                    "policy_explanation_run",
                     "policy_admin_event",
                     "embedding_profile",
                     "policy_extracted_unit",

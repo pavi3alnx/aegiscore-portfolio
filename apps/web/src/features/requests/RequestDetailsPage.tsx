@@ -13,6 +13,7 @@ import {
 import { ApiError } from "../../services/api";
 import { history, decide } from "../../services/requests";
 import { useAuth } from "../auth/AuthProvider";
+import { PolicyExplanationPanel } from "../policy/PolicyExplanationPanel";
 import type { RequestHistory, Decision } from "../../types/requests";
 import {
   auditDescription,
@@ -261,6 +262,7 @@ export function RequestDetailsPage() {
           )}
         </Card>
       </div>
+      <PolicyExplanationPanel requestId={r.id} />
       <Card>
         <h2 className="p-5 font-semibold">Approval decisions</h2>
         {data.decisions.length ? (
