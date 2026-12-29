@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Barrier
 from time import sleep
@@ -23,9 +23,21 @@ from app.policies.admin_repository import (
 )
 from app.policies.api_models import CategoryAssignment
 from app.policies.chunking import chunk_policy_units
+from app.policies.embedding_repository import (
+    EmbeddingStateConflict,
+    PolicyEmbeddingRepository,
+    StaleEmbeddingRun,
+)
+from app.policies.embedding_service import PolicyEmbeddingService
+from app.policies.embeddings import SyntheticEmbeddingProvider
 from app.policies.ingestion_repository import PolicyIngestionRepository
 from app.policies.parser import ParsedUnit
 from app.policies.repository import ChunkRunContext, PolicyChunkRepository
+from app.policies.retrieval import (
+    PolicyRetrievalRepository,
+    RetrievalScope,
+    RetrievalStatus,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -146,6 +158,7 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     _exercise_policy_lifecycle(isolated_ai_test_roles)
     _exercise_admin_policy_lifecycle(isolated_ai_test_roles)
     _exercise_exhausted_expired_run_recovery(isolated_ai_test_roles)
+    _exercise_embedding_and_retrieval(isolated_ai_test_roles)
     with pytest.raises(
         RuntimeError,
         match="Refusing to remove persisted policy extraction units while rows exist",
@@ -320,6 +333,281 @@ def _exercise_admin_policy_lifecycle(roles: Any) -> None:
         assert not deletion_replayed and deletion["status"] == "REQUESTED"
 
 
+def _exercise_embedding_and_retrieval(roles: Any) -> None:
+    """Verify synthetic embedding, SQL scope filters, conflict, and citations."""
+
+    actor_id = uuid4()
+    category = f"task7-{uuid4().hex}"
+    audience = "synthetic-task7-audience"
+    now = datetime.now(UTC)
+    scenarios: list[tuple[str, str, str, datetime, datetime | None, bool]] = [
+        (
+            "travel-policy.txt",
+            "Travel airfare receipt and reimbursement policy requires a receipt.",
+            audience,
+            now - timedelta(days=1),
+            None,
+            True,
+        ),
+        (
+            "lodging-policy.txt",
+            "Business travel lodging requires an approved nightly rate limit.",
+            audience,
+            now - timedelta(days=1),
+            None,
+            True,
+        ),
+        (
+            "private-policy.txt",
+            "Private treasury settlement requires dual custody and a vault record.",
+            "synthetic-private-audience",
+            now - timedelta(days=1),
+            None,
+            True,
+        ),
+        (
+            "future-policy.txt",
+            "Future lunar telemetry allocation requires a separate "
+            "calibration reference.",
+            audience,
+            now + timedelta(days=1),
+            None,
+            True,
+        ),
+        (
+            "not-yet-embedded.txt",
+            "Unembedded lighthouse escrow process uses a special phrase.",
+            "synthetic-unembedded-audience",
+            now - timedelta(days=1),
+            None,
+            False,
+        ),
+        (
+            "non-authoritative-policy.txt",
+            "Employee wellness allowance requires a blue comet voucher.",
+            audience,
+            now - timedelta(days=1),
+            None,
+            True,
+        ),
+    ]
+    published: list[tuple[UUID, UUID, UUID, str]] = []
+    with psycopg.connect(roles.admin_url) as connection:
+        assert_ai_test_database(connection)
+        for filename, source_text, policy_audience, starts_at, ends_at, _ in scenarios:
+            document_id = uuid4()
+            connection.execute(
+                "INSERT INTO ai.policy_document (id, created_by) VALUES (%s, %s)",
+                (document_id, actor_id),
+            )
+            version_id, chunk_id = _create_reviewable_policy_version(
+                connection,
+                document_id,
+                None,
+                1,
+                actor_id,
+                source_text,
+                category=category,
+                audience=policy_audience,
+                display_filename=filename,
+            )
+            if filename == "non-authoritative-policy.txt":
+                connection.execute(
+                    "INSERT INTO ai.policy_category_assignment "
+                    "(id, policy_version_id, category, authoritative, assigned_by) "
+                    "VALUES (%s, %s, 'synthetic-non-authoritative-category', "
+                    "false, %s)",
+                    (uuid4(), version_id, actor_id),
+                )
+            connection.execute(
+                "UPDATE ai.policy_document_version SET status = 'PUBLISHED', "
+                "effective_from = %s, effective_until = %s, reviewed_by = %s, "
+                "reviewed_at = clock_timestamp(), published_at = clock_timestamp() "
+                "WHERE id = %s",
+                (starts_at, ends_at, actor_id, version_id),
+            )
+            published.append((version_id, chunk_id, document_id, source_text))
+
+    with psycopg.connect(roles.runtime_url) as connection:
+        assert_ai_test_database(connection)
+        service = PolicyEmbeddingService(connection)
+        for index, (version_id, _, _, _) in enumerate(published):
+            if not scenarios[index][5]:
+                continue
+            first = service.process_version(version_id)
+            assert first.status == "SUCCEEDED" and not first.replayed
+            replay = service.process_version(version_id)
+            assert replay.status == "SUCCEEDED" and replay.replayed
+            assert replay.run_id == first.run_id and replay.embedded_count == 1
+
+        repository = PolicyRetrievalRepository(connection)
+        scope = RetrievalScope(
+            category=category,
+            allowed_audiences=(audience,),
+            as_of=now,
+        )
+        exact = repository.retrieve(scenarios[0][1], scope)
+        assert exact.status == RetrievalStatus.SUPPORTED
+        assert exact.citations
+        assert exact.citations[0].policy_version_id == published[0][0]
+        assert exact.citations[0].chunk_id == published[0][1]
+        assert exact.citations[0].document_name == scenarios[0][0]
+        assert exact.citations[0].source_sha256
+        assert exact.citations[0].chunk_sha256
+        assert exact.citations[0].section_path == "Test / concurrent"
+
+        private_result = repository.retrieve(scenarios[2][1], scope)
+        assert private_result.status == RetrievalStatus.INSUFFICIENT_EVIDENCE
+        future_result = repository.retrieve(scenarios[3][1], scope)
+        assert future_result.status == RetrievalStatus.INSUFFICIENT_EVIDENCE
+        unembedded_result = repository.retrieve(
+            scenarios[4][1],
+            RetrievalScope(
+                category=category,
+                allowed_audiences=("synthetic-unembedded-audience",),
+                as_of=now,
+            ),
+        )
+        assert unembedded_result.status == RetrievalStatus.INSUFFICIENT_EVIDENCE
+        historical_result = repository.retrieve(
+            scenarios[0][1],
+            RetrievalScope(
+                category=category,
+                allowed_audiences=(audience,),
+                as_of=now - timedelta(days=2),
+            ),
+        )
+        assert historical_result.status == RetrievalStatus.INSUFFICIENT_EVIDENCE
+        non_authoritative_result = repository.retrieve(
+            scenarios[5][1],
+            RetrievalScope(
+                category="synthetic-non-authoritative-category",
+                allowed_audiences=(audience,),
+                as_of=now,
+            ),
+        )
+        assert non_authoritative_result.status == RetrievalStatus.INSUFFICIENT_EVIDENCE
+
+        embedding_repository = PolicyEmbeddingRepository(connection)
+        first_claim = embedding_repository.claim_version(
+            published[4][0], lease_seconds=5
+        )
+        assert first_claim is not None
+        assert (
+            embedding_repository.claim_version(published[4][0], lease_seconds=5) is None
+        )
+        sleep(5.1)
+        recovered_claim = embedding_repository.claim_version(
+            published[4][0], lease_seconds=30
+        )
+        assert recovered_claim is not None
+        assert recovered_claim.run_id == first_claim.run_id
+        assert recovered_claim.fencing_token == first_claim.fencing_token + 1
+        vectors = SyntheticEmbeddingProvider().embed(
+            tuple(chunk.text for chunk in first_claim.chunks)
+        )
+        with pytest.raises(StaleEmbeddingRun):
+            embedding_repository.complete(first_claim, vectors)
+        recovered = embedding_repository.complete(recovered_claim, vectors)
+        assert recovered.embedded_count == 1 and not recovered.replayed
+        recovered_result = repository.retrieve(
+            scenarios[4][1],
+            RetrievalScope(
+                category=category,
+                allowed_audiences=("synthetic-unembedded-audience",),
+                as_of=now,
+            ),
+        )
+        assert recovered_result.status == RetrievalStatus.SUPPORTED
+        assert recovered_result.citations[0].policy_version_id == published[4][0]
+
+        unpublished_document = uuid4()
+        connection.execute(
+            "INSERT INTO ai.policy_document (id, created_by) VALUES (%s, %s)",
+            (unpublished_document, actor_id),
+        )
+        unpublished_version, _ = _create_reviewable_policy_version(
+            connection,
+            unpublished_document,
+            None,
+            1,
+            actor_id,
+            "Synthetic unpublished policy must not be embedded.",
+            category=category,
+            audience=audience,
+        )
+        with pytest.raises(EmbeddingStateConflict, match="only a published"):
+            service.process_version(unpublished_version)
+
+        private_conflict_id = uuid4()
+        connection.execute(
+            """
+            INSERT INTO ai.policy_category_conflict (
+                id, category, policy_version_a_id, evidence_chunk_a_id,
+                policy_version_b_id, evidence_chunk_b_id, effective_from, status,
+                created_by
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'UNRESOLVED', %s)
+            """,
+            (
+                private_conflict_id,
+                category,
+                published[0][0],
+                published[0][1],
+                published[2][0],
+                published[2][1],
+                now - timedelta(days=1),
+                actor_id,
+            ),
+        )
+        private_conflict_result = repository.retrieve(scenarios[0][1], scope)
+        assert private_conflict_result.status == RetrievalStatus.SUPPORTED
+        assert private_conflict_result.conflict_ids == ()
+        assert all(
+            item.policy_version_id != published[2][0]
+            for item in private_conflict_result.citations
+        )
+
+        conflict_id = uuid4()
+        connection.execute(
+            """
+            INSERT INTO ai.policy_category_conflict (
+                id, category, policy_version_a_id, evidence_chunk_a_id,
+                policy_version_b_id, evidence_chunk_b_id, effective_from, status,
+                created_by
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'UNRESOLVED', %s)
+            """,
+            (
+                conflict_id,
+                category,
+                published[0][0],
+                published[0][1],
+                published[1][0],
+                published[1][1],
+                now - timedelta(days=1),
+                actor_id,
+            ),
+        )
+        conflict_result = repository.retrieve(scenarios[0][1], scope)
+        assert conflict_result.status == RetrievalStatus.CONFLICTING_SOURCES
+        assert conflict_result.conflict_ids == (conflict_id,)
+        assert {item.chunk_id for item in conflict_result.citations} == {
+            published[0][1],
+            published[1][1],
+        }
+
+        connection.execute(
+            "UPDATE ai.policy_document_version SET status = 'WITHDRAWN', "
+            "withdrawn_at = clock_timestamp() WHERE id = %s",
+            (published[0][0],),
+        )
+        after_withdrawal = repository.retrieve(scenarios[0][1], scope)
+        assert after_withdrawal.status != RetrievalStatus.CONFLICTING_SOURCES
+        assert all(
+            item.policy_version_id != published[0][0]
+            for item in after_withdrawal.citations
+        )
+
+
 def _exercise_exhausted_expired_run_recovery(roles: Any) -> None:
     """The final expired lease becomes terminal without changing its fence."""
 
@@ -401,6 +689,11 @@ def _bootstrap_pgvector(roles: Any) -> None:
                 "TO {}"
             ).format(sql.Identifier(roles.runtime_role))
         )
+        connection.execute(
+            sql.SQL(
+                "GRANT EXECUTE ON FUNCTION ai.vector(ai.vector, integer, boolean) TO {}"
+            ).format(sql.Identifier(roles.runtime_role))
+        )
 
 
 def _assert_pgvector_bootstrap(roles: Any) -> None:
@@ -426,6 +719,9 @@ def _assert_pgvector_bootstrap(roles: Any) -> None:
                 has_function_privilege(
                     %s, 'ai.l2_distance(ai.vector, ai.vector)', 'EXECUTE'
                 ),
+                has_function_privilege(
+                    %s, 'ai.vector(ai.vector, integer, boolean)', 'EXECUTE'
+                ),
                 EXISTS (
                     SELECT 1
                     FROM pg_catalog.pg_proc AS p,
@@ -436,11 +732,22 @@ def _assert_pgvector_bootstrap(roles: Any) -> None:
                         'ai.cosine_distance(ai.vector, ai.vector)'::regprocedure
                       AND acl.grantee = 0
                       AND acl.privilege_type = 'EXECUTE'
+                ),
+                EXISTS (
+                    SELECT 1
+                    FROM pg_catalog.pg_proc AS p,
+                         LATERAL pg_catalog.aclexplode(
+                            COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))
+                         ) AS acl
+                    WHERE p.oid =
+                        'ai.vector(ai.vector, integer, boolean)'::regprocedure
+                      AND acl.grantee = 0
+                      AND acl.privilege_type = 'EXECUTE'
                 )
             """,
-            (roles.runtime_role, roles.runtime_role),
+            (roles.runtime_role, roles.runtime_role, roles.runtime_role),
         ).fetchone()
-        assert function_acl == (True, False, False)
+        assert function_acl == (True, False, True, False, False)
 
     with psycopg.connect(roles.runtime_url) as connection:
         assert_ai_test_database(connection)
@@ -691,6 +998,10 @@ def _create_reviewable_policy_version(
     version_number: int,
     actor_id: Any,
     source_text: str,
+    *,
+    category: str = "synthetic-test-category",
+    audience: str = "synthetic-test-only",
+    display_filename: str | None = None,
 ) -> tuple[Any, Any]:
     source_bytes = source_text.encode()
     source_digest = hashlib.sha256(source_bytes).digest()
@@ -703,7 +1014,7 @@ def _create_reviewable_policy_version(
             display_filename, media_type, source_sha256, uploaded_by, audience,
             parser_version, chunker_version
         ) VALUES (%s, %s, %s, %s, %s, %s, 'text/plain', %s, %s,
-            'synthetic-test-only', 'test-parser-v1', 'test-chunker-v1')
+            %s, 'test-parser-v1', 'test-chunker-v1')
         """,
         (
             version_id,
@@ -711,16 +1022,17 @@ def _create_reviewable_policy_version(
             version_number,
             parent_version_id,
             source_bytes,
-            f"policy-{version_number}.txt",
+            display_filename or f"policy-{version_number}.txt",
             source_digest,
             actor_id,
+            audience,
         ),
     )
     connection.execute(
         "INSERT INTO ai.policy_category_assignment "
         "(id, policy_version_id, category, authoritative, assigned_by) "
-        "VALUES (%s, %s, 'synthetic-test-category', true, %s)",
-        (uuid4(), version_id, actor_id),
+        "VALUES (%s, %s, %s, true, %s)",
+        (uuid4(), version_id, category, actor_id),
     )
     connection.execute(
         "UPDATE ai.policy_document_version SET status = 'PROCESSING' WHERE id = %s",

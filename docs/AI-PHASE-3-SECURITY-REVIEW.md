@@ -6,17 +6,24 @@ This review covers the policy-document ingestion, pgvector retrieval, and
 evidence explanation design in
 [`AI-PHASE-3-ARCHITECTURE.md`](AI-PHASE-3-ARCHITECTURE.md), including the
 Task 3 policy schema/lifecycle, Task 4 restricted parser worker, Task 5
-deterministic chunking, and Task 6 Admin policy API currently on
+deterministic chunking, Task 6 Admin policy API, and Task 7 synthetic embedding
+and scoped retrieval mechanics currently on
 `feature/ai-phase-3-implementation`. These Phase 3 changes are not merged or
 deployed. Tasks 4–6 implement parser/spool, source-mapped chunking, bounded
 Admin upload and lifecycle routes, parser-result persistence, and orchestration
-on the feature branch. Retrieval, citations, and provider integrations remain
-unimplemented. This review does not approve production data or a live provider.
+on the feature branch. Task 7's internal retrieval and citation result
+mechanics are implemented and passed the 115-test AI suite on disposable
+PostgreSQL 17. There is not yet a request-context retrieval API, persisted
+answer-citation path, or explanation generation. Live provider integrations
+remain out of scope. This review does not approve production data or a live
+provider.
 
 **Disposition: Task 3 schema/lifecycle and Task 4 parser isolation are
 implemented on the feature branch and passed their targeted synthetic-data
 checks; Task 4 is committed and pushed. Task 5 chunking/persistence and Task 6
-Admin lifecycle routes are implemented and passed targeted checks. Remaining
+Admin lifecycle routes are committed and passed targeted checks. Task 7's
+provider-free embedding and filtered retrieval mechanics passed the complete AI
+unit/evaluation/integration suite. Remaining
 Phase 3 tasks may proceed only under the recorded owner product baseline; the
 system is NOT READY for production policy data or live
 provider use.** The baseline is in
@@ -58,8 +65,9 @@ Phase 3 implementation branch. Fresh/repeat migrations and role-boundary tests
 passed on a disposable PostgreSQL 17 database. The branch changes do not
 provision or alter the existing Compose database, its volume, or local DSN
 files. Task 6 adds policy upload, review, publication, withdrawal, archive, and
-conflict-management routes. Retrieval, citations, and explanations remain
-unimplemented.
+conflict-management routes. Task 7 provides internal retrieval and citation
+result objects, but there is no request-context API, persisted answer-evidence
+path, or explanation generation.
 
 The current AI resolver returns current roles but does not authorize a specific
 request. The fixed request-context operation is future work at
@@ -126,8 +134,9 @@ access. Do not trust browser request fields or `requesterId`.
   audience is approved. Request-specific policy `as_of` uses Express's
   `submittedAt` per the approved product baseline.
 - Runtime grants are explicit per table/column. UUID keys avoid sequences;
-  exact cosine retrieval uses pgvector's `cosine_distance` with the narrow runtime
-  `EXECUTE` grant defined below. Additional callable functions require exact
+  exact cosine retrieval uses pgvector's `cosine_distance` with a narrow runtime
+  `EXECUTE` grant. The synthetic insert path also needs the exact vector
+  constructor grant documented below. Additional callable functions require exact
   privileges and negative tests. Policy admin events are append-only via
   privileges and trigger, but remain separate from Express's business audit
   and are not protected from a DB superuser.
@@ -182,8 +191,9 @@ CI uses an isolated pgvector-enabled PG17 database exactly named
 migrator/runtime roles and schema owner. Run as migrator to Phase 2 head
 `20261227_0002`; use a separately guarded CI DBA connection to install and
 verify pgvector in `ai`, revoke default `PUBLIC` execution from its functions,
-and grant the exact runtime cosine function; only the Phase 3 revision checks the
-extension and CI then runs `alembic upgrade head` as migrator, followed by a
+and grant runtime execution only on the exact vector constructor and cosine
+distance functions; only the Phase 3 revision checks the extension and CI then
+runs `alembic upgrade head` as migrator, followed by a
 repeat. Keep the API `aegiscore_test` database and its guard separate. Test
 fresh, repeat, prior-revision, restore, extension-location/version and
 unchanged-public-object paths only on disposable DBs.
@@ -197,10 +207,12 @@ tables, and `SELECT` only on embedding profiles. Column-level `UPDATE` is
 limited to version status/effective/review/publish/withdraw timestamps and
 processing status/attempt/lease/fencing/timestamps/safe failure code. No
 sequence is used. Exact cosine retrieval invokes pgvector's
-`ai.cosine_distance(ai.vector, ai.vector)`: the DBA bootstrap must revoke default
-`PUBLIC` execution from extension functions in `ai` and grant `EXECUTE` only
-on that function to the runtime role. Tests must prove the distance query works
-and unrelated vector functions are denied. Configure default privileges for
+`ai.cosine_distance(ai.vector, ai.vector)`. The DBA bootstrap must revoke default
+`PUBLIC` execution from extension functions in `ai` and grant runtime `EXECUTE`
+only on that function and the exact `ai.vector(ai.vector, integer, boolean)`
+constructor needed for vector insertion. Tests must prove insert and distance
+queries work, default `PUBLIC` execution is absent, and unrelated vector
+functions are denied. Configure default privileges for
 `aegiscore_ai_migrator` to revoke `PUBLIC` execution on later migration-created
 functions. No blanket schema-function grant is allowed; any additional
 function/sequence requires an exact grant and allow/deny test. The runtime has

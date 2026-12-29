@@ -24,17 +24,18 @@ credentials or the public schema.
 are committed and pushed. Task 3 is committed as
 `0f783f35ce247077a6105692dd205ca8364a0a7e`; its fresh/repeat PostgreSQL 17,
 privilege, and AI unit/evaluation checks passed. Task 4 is committed and pushed
-as `853c35a4d44fae2f78a0f539f135ee41704cd2d1`. Task 5 is implemented in the
-current worktree and its targeted checks passed. The parser worker uses
+as `853c35a4d44fae2f78a0f539f135ee41704cd2d1`. Task 5 chunking and source-mapped
+persistence, and Task 6 Admin lifecycle APIs, are committed and verified. The
+parser worker uses
 `pypdf==7.4.2` (BSD-3-Clause) for PDF and standard-library ZIP/XML parsing for
 DOCX; TXT is strict UTF-8. Worker tests, isolated spool smoke, worker checks,
 and Linux AI unit/evaluation tests have passed as recorded below. Task 5 adds
 deterministic chunking, source-unit mapping, and lease-fenced chunk persistence.
-Task 6 is implemented in the current worktree: Admin-only routes, immutable
-parser-unit persistence, parse-to-chunk orchestration, and policy lifecycle
-transactions are present. Targeted AI checks pass (106 tests), API regression
-checks pass, and web typecheck/format/tests pass (50 tests). The separate Task 6
-commit is pending final diff review.
+Task 6 adds Admin-only routes, immutable parser-unit persistence, parse-to-chunk
+orchestration, and policy lifecycle transactions; targeted AI, API, and web
+checks passed. Task 7 synthetic embedding persistence and SQL-scoped retrieval
+are implemented in the current worktree; the full AI unit, evaluation, and
+PostgreSQL 17 integration suite passed (115 tests).
 
 Implementation order follows the dependency graph below. Task 1 decisions and
 Task 2's disposable database baseline are gates. Once they pass, parser
@@ -229,10 +230,12 @@ attempt/lease/fencing/timestamps/safe failure code. Do not grant table-level
 UPDATE, DELETE, or TRUNCATE. `policy_admin_event` remains append-only by both
 privileges and trigger. The exact-scan `<=>` operator invokes
 `ai.cosine_distance(ai.vector, ai.vector)`: the DBA bootstrap revokes default
-`PUBLIC` execution from pgvector functions in `ai`, then grants the runtime
-role `EXECUTE` only on that exact function. Verify the vector query succeeds
-and unrelated vector functions remain unavailable. Do not grant `EXECUTE` on
-all schema functions. Set default privileges for
+`PUBLIC` execution from pgvector functions in `ai`, then grants runtime
+`EXECUTE` only on that distance function and the exact
+`ai.vector(ai.vector, integer, boolean)` constructor required for validated
+vector insertion. Verify both runtime operations and ensure unrelated vector
+functions remain unavailable. Do not grant `EXECUTE` on all schema functions.
+Set default privileges for
 `aegiscore_ai_migrator` to revoke `PUBLIC` execution on subsequently created
 functions. Sequences and additional callable functions need exact grants plus
 allow/deny tests in the same task.
@@ -503,7 +506,8 @@ stale embedding hash; incomplete embedding run; withdrawal/effective-time
 filters; audience boundaries; zero unauthorized retrieval; top-k and context
 caps; documented conflicting pair present in the candidate set; no claim that
 an absent conflict was disproven; recorded unresolved conflict blocks before
-ranking; no public-schema access.
+ranking; no public-schema access; exact vector-constructor and distance
+function grants with unrelated extension functions denied.
 
 **Suggested commit:** `feat(ai): add policy embeddings and scoped pgvector search`
 

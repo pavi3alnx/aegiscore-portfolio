@@ -15,7 +15,10 @@ chunker, lease-fenced chunk repository, and source-mapping migration are
 implemented and verified on the feature branch. Task 6's Admin-only policy
 routes, replay-safe lifecycle operations, extracted-unit persistence, and
 worker-to-database orchestration are implemented and verified on the feature
-branch. Retrieval, embeddings, and cited explanations remain future work.
+branch. Task 7's deterministic synthetic embedding persistence and SQL-scoped
+retrieval mechanics are implemented in the current worktree and passed the
+115-test AI suite on disposable PostgreSQL 17. A public request-context search
+path, persisted answer citations, and explanation generation remain future work.
 
 Phase 3 adds a governed policy-document catalogue, safe text extraction,
 versioned section chunks, an embedding interface, pgvector retrieval, and concise
@@ -69,9 +72,11 @@ deployment approvals remain distinct gates.
   continues to own business models in `public`.
 - The running AI runtime exposes the Phase 2 conversation API and, on the
   Phase 3 implementation branch, the Task 6 Admin-only policy lifecycle API.
-  The policy-admin feature flag defaults off. The synthetic provider remains
-  the only provider; retrieval, embeddings, citations, and requester/approver
-  policy explanations are not implemented yet.
+  The policy-admin feature flag defaults off. Task 7 adds provider-free
+  synthetic embedding persistence and a scoped retrieval repository. No
+  requester/approver search route, persisted answer citations, or policy
+  explanation endpoint is implemented yet; the deterministic synthetic
+  provider remains the only embedding provider.
 - Express has `REQUESTER`, `APPROVER`, and `ADMIN` roles and an append-only
   `AdminAuditEvent` for user-role replacement. That table requires a target user
   and its current action enum is role-specific, so it is not a suitable policy
@@ -368,8 +373,10 @@ its isolated runtime-role name and verifies the resulting allow/deny matrix.
 The planned exact-scan query uses pgvector's `<=>` operator, implemented by
 `ai.cosine_distance(ai.vector, ai.vector)`. During DBA bootstrap, revoke the
 extension functions' default `PUBLIC` execution in `ai`, then grant the runtime
-role `EXECUTE` only on that exact cosine function. Test that the runtime distance
-query works and unrelated vector functions are not executable. Do not grant
+role `EXECUTE` only on the exact cosine function and the exact
+`ai.vector(ai.vector, integer, boolean)` constructor required to insert a
+validated vector literal. Test runtime distance scoring and vector insertion,
+and verify unrelated vector functions remain unavailable. Do not grant
 `EXECUTE` on all functions in the schema. Configure
 `ALTER DEFAULT PRIVILEGES FOR ROLE aegiscore_ai_migrator REVOKE EXECUTE ON
 FUNCTIONS FROM PUBLIC` so later migration-created functions do not become
@@ -398,9 +405,10 @@ owns DDL objects; runtime does not own policy, embedding, or audit tables.
    `pg_extension.extversion` and `pg_namespace.nspname` rather than trusting
    `CREATE EXTENSION IF NOT EXISTS`. Revoke default `PUBLIC` execution from
    pgvector functions in `ai`, then grant runtime `EXECUTE` only on
+   `ai.vector(ai.vector, integer, boolean)` for validated vector insertion and
    `ai.cosine_distance(ai.vector, ai.vector)` for the planned exact scan. Verify
-   the resulting ACL and a runtime distance query. Do not give the extension
-   bootstrap credential to either application role.
+   both ACLs, a runtime vector insert, and a distance query. Do not give the
+   extension bootstrap credential to either application role.
 5. **Run Phase 3 migration:** the Phase 3 vector-dependent revision checks the
    installed extension's schema and exact version before creating any
    vector-dependent objects. It fails closed if the DBA bootstrap is missing
