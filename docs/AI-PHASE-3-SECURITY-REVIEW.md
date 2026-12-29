@@ -2,16 +2,19 @@
 
 ## Scope and disposition
 
-This review covers the proposed policy-document ingestion, pgvector retrieval,
-and evidence explanation design in
-[`AI-PHASE-3-ARCHITECTURE.md`](AI-PHASE-3-ARCHITECTURE.md). It is grounded in
-merged `main` commit `afea49e4a87a05255c4724dd82504bde43788e68` and does not
-claim that Phase 3 policy features exist. This planning review does not approve
-implementation, production data, or a live provider.
+This review covers the policy-document ingestion, pgvector retrieval, and
+evidence explanation design in
+[`AI-PHASE-3-ARCHITECTURE.md`](AI-PHASE-3-ARCHITECTURE.md), including the
+Task 3 policy schema/lifecycle implementation currently on
+`feature/ai-phase-3-implementation`. It is not merged or deployed. Policy
+routes, parser isolation, retrieval, citations, and provider integrations are
+still unimplemented. This review does not approve production data or a live
+provider.
 
-**Disposition: READY for synthetic-only implementation under the recorded
-project-owner product baseline; NOT READY for production policy data or live
-provider use.** The baseline is in
+**Disposition: Task 3 schema/lifecycle is implemented and passed its targeted
+synthetic-data checks. Remaining Phase 3 tasks may proceed only under the
+recorded project-owner product baseline; the system is NOT READY for production
+policy data or live provider use.** The baseline is in
 [`AI-POLICY-GOVERNANCE.md`](AI-POLICY-GOVERNANCE.md). It does not grant legal,
 privacy, DBA, or deployment approval. Task-specific security and database gates
 still apply. No Phase 3 feature may approve or reject a request.
@@ -35,6 +38,13 @@ checkout. That is a **deployment prerequisite**, not a pending code-wiring
 fix. Existing health/readiness endpoints still do not prove conversation DB
 access. Require a safe database-backed runtime smoke after additive admin
 provisioning; never use Prisma credentials or the development DB to bypass it.
+
+Task 3 now adds revision `20261229_0003` and strict policy-domain models on the
+Phase 3 implementation branch. Fresh/repeat migrations and role-boundary tests
+passed on a disposable PostgreSQL 17 database. The branch changes do not
+provision or alter the existing Compose database, its volume, or local DSN
+files. The runtime still has no policy route or repository, and there is no
+document upload, parsing, retrieval, citation, or publication operation yet.
 
 The current AI resolver returns current roles but does not authorize a specific
 request. The fixed request-context operation is future work at
@@ -182,6 +192,22 @@ function/sequence requires an exact grant and allow/deny test. The runtime has
 no `UPDATE/DELETE/TRUNCATE` on
 `policy_admin_event`, no `ai.alembic_version` access, and no Prisma/business
 table access. Tests must prove allowed operations work and forbidden ones fail.
+
+The Task 3 migration implements that matrix for the pre-provisioned runtime
+role named by `AI_RUNTIME_DATABASE_ROLE`; it defaults to
+`aegiscore_ai_runtime` and is not created by Alembic. Its actual `UPDATE` list
+includes `policy_document_version.reviewed_by` in addition to status, effective
+interval, and review/publication timestamps. The disposable test fixture
+supplies its own role name and verifies the grants. The DBA's exact pgvector
+function ACL remains a bootstrap prerequisite; it is not granted by the
+migration.
+
+**Task 3 verification:** the non-root Linux runner passed 20 PostgreSQL 17
+integration tests and 74 AI unit/evaluation tests. Ruff lint, Ruff format, and
+mypy passed. The host Windows run of the broader unit/evaluation suite could
+not run the existing Express-client TLS fixture because OpenSSL was unavailable;
+the Linux runner executed that fixture successfully. No Compose database or
+existing volume was used.
 
 ## Required security tests
 

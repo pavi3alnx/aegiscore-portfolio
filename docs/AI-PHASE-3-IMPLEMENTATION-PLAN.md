@@ -161,14 +161,33 @@ inventory checks.
 
 ## Task 3 — Policy domain, persistence and lifecycle migrations
 
+**Status on `feature/ai-phase-3-implementation`:** Implemented and verified;
+the task-specific commit and push are pending this final review. The revision
+`20261229_0003` creates the policy domain tables and synthetic pgvector profile
+inside the pre-provisioned `ai` schema. `app/policies/models.py` provides strict
+domain models. It does not add policy routes, repositories, parser execution,
+retrieval, or production provider calls; those remain in later tasks.
+
+The migration uses the pre-existing, separately provisioned runtime role named
+by `AI_RUNTIME_DATABASE_ROLE` (default `aegiscore_ai_runtime`). It grants only
+the documented table and column privileges, adds database lifecycle/source
+guards, and never creates roles or installs the extension. On a fresh and
+repeat PostgreSQL 17 migration test, the baseline ran before DBA extension
+bootstrap, the Phase 3 migration checked the bootstrapped extension, schema and
+revision checks passed, runtime privilege allow/deny checks passed, and the
+policy lifecycle regression passed. The integration suite passed 20 tests;
+the AI unit/evaluation suite passed 74 tests in the Linux non-root runner.
+
 **Goal:** Add owner-controlled policy versions, processing state, chunks,
 embedding-profile metadata, evidence references and append-only policy admin
 history under `ai`.
 
-**Expected files/modules:** `apps/ai-service/alembic/versions/` new revision;
-`apps/ai-service/app/policies/models.py`, repository/service modules and
-`app/db/` grants; `tests/unit/` and `tests/integration/` migration/repository
-tests.
+**Implemented files:** `apps/ai-service/alembic/versions/20261229_0003_policy_schema.py`,
+`apps/ai-service/app/policies/models.py`, `apps/ai-service/tests/unit/test_policy_models.py`,
+and migration/lifecycle coverage in `apps/ai-service/tests/integration/test_migrations.py`.
+`AI_RUNTIME_DATABASE_ROLE` wiring is present in the CI job, Compose migration
+service and `.env.example`. Policy repositories and HTTP routes are deferred to
+their dependent tasks.
 
 **Dependencies:** Tasks 1–2 and a verified disposable runtime/migration role
 fixture. Local Compose role/schema/DSN provisioning is a separate deployment
@@ -222,6 +241,14 @@ allow/deny matrices; stale-fence rejection and crash recovery; idempotent
 version/run creation; immutable source/chunk update rejection; two concurrent
 publication attempts; runtime positive grants and negative DDL/public/
 Alembic/audit mutation tests; retention-safe withdrawal and citation lookup.
+
+**Verified for this task:** Fresh baseline, missing-extension failure gate,
+DBA bootstrap, fresh upgrade, repeated upgrade, prior-revision downgrade and
+re-upgrade, policy object/revision inventory, privilege matrix, lifecycle
+transitions, parse/chunk prerequisites, stale chunk fencing, embedding
+dimension/provenance, exact conflict evidence references, racing publication
+transactions, and refusal to downgrade populated policy data. Citation lookup
+is not implemented here; it remains in the later retrieval task.
 
 **Suggested commit:** `feat(ai): persist versioned policy documents and evidence`
 

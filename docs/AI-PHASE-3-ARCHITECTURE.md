@@ -2,9 +2,13 @@
 
 ## Status and scope
 
-Planning document for Phase 3. The repository baseline is merged `main` commit
-`afea49e4a87a05255c4724dd82504bde43788e68` (PR #3). Policy routes, parser
-isolation, pgvector, policy tables, and provider integrations do not yet exist.
+Architecture document for Phase 3. The baseline includes merged `main` commit
+`afea49e4a87a05255c4724dd82504bde43788e68` (PR #3), followed by the Phase 3
+Task 1 governance and Task 2 pgvector-baseline commits on the implementation
+branch. Task 3's policy-domain models and Alembic revision are now implemented
+on that branch and verified against disposable PostgreSQL 17; they are not yet
+merged or applied to the Compose database. Policy routes, parser isolation,
+retrieval, and provider integrations remain future work.
 
 Phase 3 adds a governed policy-document catalogue, safe text extraction,
 versioned section chunks, an embedding interface, pgvector retrieval, and concise
@@ -52,12 +56,14 @@ deployment approvals remain distinct gates.
   was reviewed. An administrator must provision those additively before a
   local AI runtime smoke test. Do not substitute the Prisma/API DSN or alter
   the existing volume to work around the missing local setup.
-- No vector extension or Phase 3 policy table exists. The existing Phase 2
-  tables and persistence remain in `ai`; Prisma continues to own business
-  models in `public`.
-- The AI runtime exposes the Phase 2 conversation API and uses the deterministic
-  `StubExtractor`/provider path. Its API and ORM types do not include policy
-  documents, chunks, embeddings, citations, or policy administration.
+- The Task 3 migration defines policy tables and pgvector objects in `ai`, and
+  migration tests exercise them only on disposable databases. The existing
+  Compose database, named volume, and local data have not been changed. Prisma
+  continues to own business models in `public`.
+- The running AI runtime still exposes only the Phase 2 conversation API and
+  deterministic `StubExtractor`/provider path. Task 3 adds strict policy-domain
+  Pydantic models, but no policy HTTP routes, repositories, parser, retrieval,
+  citations, or policy administration are wired into the runtime.
 - Express has `REQUESTER`, `APPROVER`, and `ADMIN` roles and an append-only
   `AdminAuditEvent` for user-role replacement. That table requires a target user
   and its current action enum is role-specific, so it is not a suitable policy
@@ -199,6 +205,18 @@ matching embedding run succeeds.
 | `PUBLISHED`       | Admin withdraws                                                                                   | `WITHDRAWN`         | Excluded from new retrieval; historical evidence remains traceable |
 | `PUBLISHED`       | A replacement version takes effect                                                                | `PUBLISHED`         | Close the prior interval atomically; never rewrite its content     |
 
+The Task 3 database trigger enforces the `PROCESSING` to `REVIEW_REQUIRED`
+gate: at least one chunk must exist, and successful `PARSE` and `CHUNK` runs
+must match the immutable version's source digest and declared parser/chunker
+versions. Each inserted chunk records its `CHUNK` run, source digest and
+fencing token; insertion is rejected unless that run is currently `RUNNING`,
+its lease has not expired, its tool version matches both the chunk and the
+immutable version's declared chunker version, and its fence and digest match
+the version. Reviewability is tied to a chunk produced by that exact
+successful `CHUNK` run. An expired worker cannot complete the run until it
+reclaims a new fence. This prevents stale workers, mismatched tool versions,
+or partial runs from making a version reviewable.
+
 Archiving is a separate logical-document operation recorded with an
 administrator event. It excludes all its versions from new requests without
 changing immutable version bytes or historical evidence. Controlled deletion
@@ -248,18 +266,18 @@ approval before production documents are accepted.
 All durable policy rows and vector indexes live only in `ai`; do not add policy,
 chunk, embedding, or document relations to Prisma's `public` business models.
 
-| Table                           | Purpose and important constraints                                                                                                                                                                                                                |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `ai.policy_document`            | Stable logical policy ID and creation metadata. No mutable current-version pointer; current applicability is derived from version status/intervals.                                                                                              |
-| `ai.policy_document_version`    | Immutable version number, original bytes, normalized media type, SHA-256, upload actor, server-controlled audience, lifecycle, parser/chunker versions, effective interval, review/publish/withdraw timestamps. Unique `(document_id, version)`. |
-| `ai.policy_category_assignment` | Administrator-assigned exact category strings and an explicit authoritative marker bound to a policy version; uniqueness and publication constraints prevent ambiguous assignments.                                                              |
-| `ai.policy_category_conflict`   | Admin-recorded unresolved/resolved conflict scoped to category, authoritative version/evidence references and effective interval; an unresolved active row blocks request analysis.                                                              |
-| `ai.policy_processing_run`      | Idempotent `PARSE`, `CHUNK`, or `EMBED` stage record keyed by version, source hash, tool versions, and profile; bounded status, attempt, lease/fencing, sanitized failure code, and timestamps.                                                  |
-| `ai.policy_chunk`               | Immutable chunk ID, version ID, ordinal, normalized section path, page start/end, text and text hash. Unique `(version_id, ordinal)` and indexes by version/section.                                                                             |
-| `ai.embedding_profile`          | Non-secret model/provider label, immutable model version, dimensions and distance metric. No credentials. A profile change creates a new identity.                                                                                               |
-| `ai.policy_chunk_embedding`     | Chunk ID, profile ID, `vector(8)` synthetic vector, source chunk hash and created time. Unique `(chunk_id, profile_id, source_hash)`.                                                                                                            |
-| `ai.policy_answer_evidence`     | Persisted bounded reference from an answer/run to exact chunk/version IDs, content hash, and UTC retrieval timestamp; never a duplicate policy body.                                                                                             |
-| `ai.policy_admin_event`         | Append-only upload/review/category/authority/publish/withdraw/archive/deletion/conflict-resolution actor, action, document/version IDs, hashes and metadata; no full document text.                                                              |
+| Table                           | Purpose and important constraints                                                                                                                                                                                                                                |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ai.policy_document`            | Stable logical policy ID and creation metadata. No mutable current-version pointer; current applicability is derived from version status/intervals.                                                                                                              |
+| `ai.policy_document_version`    | Immutable version number, original bytes, normalized media type, SHA-256, upload actor, server-controlled audience, lifecycle, parser/chunker versions, effective interval, review/publish/withdraw timestamps. Unique `(document_id, version)`.                 |
+| `ai.policy_category_assignment` | Administrator-assigned exact category strings and an explicit authoritative marker bound to a policy version; uniqueness and publication constraints prevent ambiguous assignments.                                                                              |
+| `ai.policy_category_conflict`   | Admin-recorded unresolved/resolved conflict scoped to category, authoritative version/evidence references and effective interval; an unresolved active row blocks request analysis.                                                                              |
+| `ai.policy_processing_run`      | Idempotent `PARSE`, `CHUNK`, or `EMBED` stage record keyed by version, source hash, tool versions, and profile; bounded status, attempt, lease/fencing, sanitized failure code, and timestamps.                                                                  |
+| `ai.policy_chunk`               | Immutable chunk ID, version ID, source digest, and the exact `CHUNK` processing-run ID/fencing token that produced it, plus ordinal, normalized section path, page start/end, text and text hash. Unique `(version_id, ordinal)` and indexes by version/section. |
+| `ai.embedding_profile`          | Non-secret model/provider label, immutable model version, dimensions and distance metric. No credentials. A profile change creates a new identity.                                                                                                               |
+| `ai.policy_chunk_embedding`     | Version/chunk/profile IDs, `vector(8)` synthetic vector, source and chunk hashes, and the exact embedding-run ID/fencing token. Unique `(chunk_id, profile_id, chunk_sha256)`.                                                                                   |
+| `ai.policy_answer_evidence`     | Persisted bounded reference from an answer/run to exact chunk/version IDs, content hash, and UTC retrieval timestamp; never a duplicate policy body.                                                                                                             |
+| `ai.policy_admin_event`         | Append-only upload/review/category/authority/publish/withdraw/archive/deletion/conflict-resolution actor, action, document/version IDs, hashes and metadata; no full document text.                                                                              |
 
 Phase 3 uses exactly one immutable, non-semantic `synthetic-v1` profile with
 dimension 8 and cosine distance. The SQL column is `vector(8)` and the profile row
@@ -313,7 +331,7 @@ on `policy_document`, `policy_document_version`, `policy_category_assignment`,
 `policy_chunk_embedding`, `policy_answer_evidence`, and `policy_admin_event`;
 grant no runtime writes on `embedding_profile`. Grant
 column-level `UPDATE` only on `policy_document_version.status`,
-`effective_from`, `effective_until`, `reviewed_at`, `published_at`, and
+`effective_from`, `effective_until`, `reviewed_by`, `reviewed_at`, `published_at`, and
 `withdrawn_at`, and on `policy_processing_run.status`, `attempt`,
 `fencing_token`, `lease_expires_at`, `started_at`, `completed_at`,
 `safe_failure_code`, and `updated_at`. Database transition/immutability guards
@@ -321,6 +339,11 @@ must reject updates outside legal transitions. `policy_admin_event` is
 append-only: the runtime role has no `UPDATE`, `DELETE`, or `TRUNCATE` grant,
 and a trigger rejects mutation. Runtime cannot read or modify
 `ai.alembic_version`, create schema objects, or access Prisma business tables.
+The migration reads `AI_RUNTIME_DATABASE_ROLE` (default
+`aegiscore_ai_runtime`), validates it as a PostgreSQL identifier, and grants
+only the listed object/column privileges to that pre-provisioned role. It does
+not create roles or provision credentials. The CI integration fixture supplies
+its isolated runtime-role name and verifies the resulting allow/deny matrix.
 The planned exact-scan query uses pgvector's `<=>` operator, implemented by
 `ai.cosine_distance(ai.vector, ai.vector)`. During DBA bootstrap, revoke the
 extension functions' default `PUBLIC` execution in `ai`, then grant the runtime

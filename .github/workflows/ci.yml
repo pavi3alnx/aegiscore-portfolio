@@ -120,6 +120,7 @@ jobs:
       AI_TEST_DATABASE_URL: postgresql://aegiscore_ai:ai-ci-only-password@localhost:5432/aegiscore_ai_test
       AI_MIGRATION_DATABASE_URL: postgresql://aegiscore_ai:ai-ci-only-password@localhost:5432/aegiscore_ai_test
       AI_MIGRATION_EXPECTED_DATABASE: aegiscore_ai_test
+      AI_RUNTIME_DATABASE_ROLE: aegiscore_ai_runtime_test
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v7

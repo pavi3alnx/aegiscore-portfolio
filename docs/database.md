@@ -150,3 +150,32 @@ and restore plus database/collation/index compatibility rehearsal succeeds on
 a disposable copy. Do not use the Compose development database for AI
 integration tests; those tests require the exact `aegiscore_ai_test` identity
 guard as their first SQL operation.
+
+### Task 3 policy schema and grants
+
+The Phase 3 implementation branch adds Alembic revision `20261229_0003` after
+the Phase 2 baseline. It requires the DBA-installed `vector` 1.0.0 extension in
+the pre-provisioned `ai` schema and never installs or changes the extension.
+Alembic must connect as the non-superuser owner of `ai`; it has no database-wide
+`CREATE` and no `public` or Prisma-table privileges. Before applying this
+revision in a deployment, provision the runtime role named by
+`AI_RUNTIME_DATABASE_ROLE` (default `aegiscore_ai_runtime`) so the migration can
+grant it the policy privileges. Alembic does not create that role or its
+credentials.
+
+Revision `20261229_0003` adds only AI-schema objects. The runtime role receives
+`SELECT, INSERT` on policy documents, versions, category assignments/conflicts,
+processing runs, chunks, embeddings, answer evidence, and policy admin events;
+`SELECT` on embedding profiles; and column-level `UPDATE` on version lifecycle
+fields (including `reviewed_by`) and processing-run status/lease/fencing fields.
+It receives no `DELETE`, `TRUNCATE`, schema `CREATE`, migration-version access,
+or public/Prisma access. Policy admin events and source/chunk content are
+protected by grants and database guards. The Phase 3 migration does not grant
+pgvector function execution; the separately guarded DBA bootstrap grants only
+the exact cosine-distance function needed by the runtime.
+
+The disposable PostgreSQL 17 integration test verifies fresh and repeat
+migrations, policy objects and revision, the runtime allow/deny privilege
+matrix, source and worker-fence lifecycle guards, and refusal to downgrade
+populated policy data. No existing Compose service, database, or persistent
+volume is changed by that test.
