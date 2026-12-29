@@ -5,10 +5,13 @@
 Architecture document for Phase 3. The baseline includes merged `main` commit
 `afea49e4a87a05255c4724dd82504bde43788e68` (PR #3), followed by the Phase 3
 Task 1 governance and Task 2 pgvector-baseline commits on the implementation
-branch. Task 3's policy-domain models and Alembic revision are now implemented
-on that branch and verified against disposable PostgreSQL 17; they are not yet
-merged or applied to the Compose database. Policy routes, parser isolation,
-retrieval, and provider integrations remain future work.
+branch. Task 3's policy-domain models and Alembic revision are implemented in
+commit `0f783f35ce247077a6105692dd205ca8364a0a7e` and verified against
+disposable PostgreSQL 17; they are not yet merged or applied to the Compose
+database. Task 4's isolated parser worker and spool contracts are implemented
+on the branch and verified with synthetic documents and an isolated Docker
+smoke. Admin upload routes and worker-to-database orchestration are not yet
+implemented; retrieval and provider integrations remain future work.
 
 Phase 3 adds a governed policy-document catalogue, safe text extraction,
 versioned section chunks, an embedding interface, pgvector retrieval, and concise
@@ -169,11 +172,15 @@ flowchart LR
 
 The parser worker is the only new isolated execution boundary. It receives a
 bounded file in an input-only spool and emits bounded plain-text/section metadata
-to an output-only spool. It has no network, database URL, provider credential,
-service credential, JWT secret, or mounted application source. The FastAPI
-service owns the spool and validates worker output before persisting it. Use a
-single worker/concurrency limit initially; do not expose a generic worker HTTP
-API or mount the Docker socket into FastAPI.
+to an output-only spool. The Task 4 worker accepts PDF, DOCX, and strict UTF-8
+TXT. PDF parsing uses `pypdf==7.4.2` (BSD-3-Clause); DOCX uses Python's standard
+library `zipfile` and `xml.etree.ElementTree` after archive and XML safety
+checks. It has no network, database URL, provider credential, service
+credential, JWT secret, or mounted application source. The FastAPI service
+owns the spool and validates worker output before persisting it. Compose starts
+one worker with a single-job spool; it has no health dependency or HTTP API.
+Do not mount the Docker socket into FastAPI. The upload route and DB orchestration
+are future Task 6 integration work.
 
 ### Admin document lifecycle
 
@@ -419,13 +426,18 @@ routine rollback.
 3. FastAPI atomically claims the `PARSE` run in `ai` with a lease/fence and
    writes one random-ID task envelope to a bounded private spool. It does not
    pass paths or shell arguments from uploaded content.
-4. The no-network worker parses PDF text or strict UTF-8 text only. Disable
-   scripts, attachments, remote references, embedded-file execution and OCR.
-   Reject encrypted PDFs and unsupported or malformed features. Enforce byte,
-   page, decompression, output, CPU, memory, process, and wall-clock limits.
-5. FastAPI validates the result's strict schema, run/version IDs, source digest,
-   tool version, fencing token, page map, Unicode and size. It persists
-   deterministic section-aware chunks and advances the `CHUNK` run by CAS.
+4. The Task 4 no-network worker parses PDF, DOCX, or strict UTF-8 TXT. PDF uses
+   pinned `pypdf==7.4.2`; DOCX parsing uses bounded ZIP inspection and standard
+   library XML parsing with DTD/entity declarations rejected. No archive
+   member is extracted to disk. Links and embedded content remain inert; OCR,
+   scripts, remote references, embedded-file execution and arbitrary converters
+   are absent. Enforce byte, page, archive, decompression, text/output, CPU,
+   memory, process and wall-clock limits.
+5. The implemented Task 4 FastAPI-side contract validates a strict result
+   envelope, run/version IDs, source digest, tool version, fencing token,
+   output digest, units and size. Persisting parse results and advancing the
+   `CHUNK` run by CAS are not implemented yet; Task 5 integrates deterministic
+   chunking with the database.
    Duplicate delivery cannot create a second result for the same processing key.
 6. An administrator reviews the original and extracted text, completed chunks,
    audience and dates before publication. Only a successful transaction makes
@@ -441,9 +453,9 @@ The database `policy_processing_run` lease is authoritative; filesystem
 presence does not claim work. FastAPI runs one parser job at a time and creates
 an opaque UUID run directory plus a fixed-name manifest. The manifest contains
 only run ID, policy-version ID, source digest, stage, tool version and fencing
-token. It never contains credentials or a user-selected path. The source is
-read back from the immutable `ai` version, then written as a fixed `source.pdf`
-or `source.txt` name.
+token and allowlisted media type. It never contains credentials or a
+user-selected path. The source is read back from the immutable `ai` version,
+then written as the fixed `source.bin` name.
 
 Use separate named input and output spool volumes. FastAPI owns and writes the
 input; the worker mounts it read-only. The worker writes only to the output
@@ -462,14 +474,17 @@ Both sides accept only fixed basenames and strict UUID run IDs. Resolve paths
 under the pre-created spool root, reject symlinks/non-regular files, open with
 no-follow and exclusive-create flags where applicable, and verify the final
 resolved parent before use. Output is a bounded strict JSON envelope with the
-same run ID, policy-version ID, source digest, tool version, and fence; FastAPI
-validates all fields and rechecks the live DB lease before accepting it. A
-stale fence or mismatched digest is discarded. After a successful CAS, FastAPI
-deletes only that run's spool files. Stale cleanup first verifies the database
-run is terminal or its lease expired; it never deletes the immutable source
-version. After a crash, FastAPI can reconstruct the spool input from that
-version and retry the same idempotency key with a new fence. Duplicate delivery
-uses the existing run/result; only one active parser worker is allowed initially.
+same run ID, policy-version ID, source digest, parser version, and fence; FastAPI
+validates all fields and must recheck the live DB lease before accepting it.
+That DB-integrated acceptance is not yet implemented. The implemented
+acknowledgement handshake writes an exact task/fence acknowledgement only after
+the caller's durable decision; the worker removes its output, then FastAPI may
+remove its input and active lock after verified terminal cleanup. A stale fence
+or mismatched digest is rejected. Recovery/lease orchestration remains a Task 5
+integration responsibility: it must check DB state before stale cleanup, never
+delete the immutable source version, and replay the same stage key with a new
+fence after expiry. Duplicate delivery reuses the existing task/result; only
+one worker-visible job is permitted.
 
 PDF objects and extracted text are untrusted data. Never follow a link or run an
 instruction found in them. Treat prompt-injection text as quoted evidence, not

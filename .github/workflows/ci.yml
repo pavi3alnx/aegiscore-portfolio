@@ -130,7 +130,9 @@ jobs:
         with:
           version: 0.14.0
           enable-cache: true
-          cache-dependency-glob: apps/ai-service/uv.lock
+          cache-dependency-glob: |
+            apps/ai-service/uv.lock
+            apps/ai-service/parser-worker/uv.lock
       - run: uv sync --locked --all-groups
         working-directory: apps/ai-service
       - run: uv run ruff check .
@@ -145,8 +147,26 @@ jobs:
         working-directory: apps/ai-service
       - run: uv run pytest -m integration tests/integration
         working-directory: apps/ai-service
+      - run: uv sync --locked --all-groups
+        working-directory: apps/ai-service/parser-worker
+      - run: uv run ruff check .
+        working-directory: apps/ai-service/parser-worker
+      - run: uv run ruff format --check .
+        working-directory: apps/ai-service/parser-worker
+      - run: uv run mypy
+        working-directory: apps/ai-service/parser-worker
+      - run: uv run pytest
+        working-directory: apps/ai-service/parser-worker
+      - run: uv audit
+        working-directory: apps/ai-service/parser-worker
       - name: Build AI service image
         run: docker build --tag aegiscore-ai-service:ci apps/ai-service
+      - name: Build isolated parser worker image
+        run: >-
+          docker build
+          --file apps/ai-service/parser-worker/Dockerfile
+          --tag aegiscore-policy-parser-worker:ci
+          apps/ai-service
       - name: Audit locked Python dependencies
         run: uv audit
         working-directory: apps/ai-service

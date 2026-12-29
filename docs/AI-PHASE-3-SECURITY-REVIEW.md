@@ -5,14 +5,16 @@
 This review covers the policy-document ingestion, pgvector retrieval, and
 evidence explanation design in
 [`AI-PHASE-3-ARCHITECTURE.md`](AI-PHASE-3-ARCHITECTURE.md), including the
-Task 3 policy schema/lifecycle implementation currently on
-`feature/ai-phase-3-implementation`. It is not merged or deployed. Policy
-routes, parser isolation, retrieval, citations, and provider integrations are
-still unimplemented. This review does not approve production data or a live
-provider.
+Task 3 policy schema/lifecycle and Task 4 restricted parser worker currently on
+`feature/ai-phase-3-implementation`. Neither is merged or deployed. Task 4
+implements parser and spool primitives, but policy upload routes,
+database-backed worker orchestration, retrieval, citations, and provider
+integrations are still unimplemented. This review does not approve production
+data or a live provider.
 
-**Disposition: Task 3 schema/lifecycle is implemented and passed its targeted
-synthetic-data checks. Remaining Phase 3 tasks may proceed only under the
+**Disposition: Task 3 schema/lifecycle and Task 4 parser isolation are
+implemented on the feature branch and passed their targeted synthetic-data
+checks. Task 4 is not yet committed or pushed. Remaining Phase 3 tasks may proceed only under the
 recorded project-owner product baseline; the system is NOT READY for production
 policy data or live provider use.** The baseline is in
 [`AI-POLICY-GOVERNANCE.md`](AI-POLICY-GOVERNANCE.md). It does not grant legal,
@@ -209,6 +211,16 @@ not run the existing Express-client TLS fixture because OpenSSL was unavailable;
 the Linux runner executed that fixture successfully. No Compose database or
 existing volume was used.
 
+**Task 4 verification:** an isolated Linux parser suite passed 21 tests; worker
+Ruff lint, Ruff format, and strict mypy passed. The AI unit/evaluation suite
+passed 74 tests in a Linux container. Both AI and parser-worker images built,
+Compose configuration validation passed, and a synthetic TXT spool stage,
+parse, result validation, acknowledgement, and cleanup smoke passed using
+temporary isolated volumes. The parser container ran non-root with no network,
+read-only root, no capabilities, and no secrets. No database integration or
+upload/API end-to-end behavior was tested for Task 4. Existing Compose services
+and persistent volumes were not used or changed.
+
 ## Required security tests
 
 1. Upload authorization: missing/expired/revoked cookie, missing or incorrect
@@ -222,7 +234,9 @@ existing volume was used.
    returned. Verify `submittedAt`/`validUntil`. Test exact service credential,
    TLS hostname/CA and rotation.
 4. Parser worker has no network, DB, provider, service credentials, JWT secret,
-   host mount or Docker socket. Hostile PDFs cannot escape resource ceilings.
+   host mount or Docker socket. PDF, DOCX and TXT parser cases exercise
+   configured input and output ceilings; container resource limits are set.
+   These checks do not prove resistance to every parser exploit.
 5. Parser spool tests cover fixed names, no-follow opens, traversal/symlink
    attempts, one active worker-accessible job, terminal-output cleanup before
    another job, duplicate delivery, stale result cleanup, digest/version/fence

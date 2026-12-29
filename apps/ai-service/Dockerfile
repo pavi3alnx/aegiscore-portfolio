@@ -19,8 +19,14 @@ ENV PATH="/opt/venv/bin:$PATH" \
 
 WORKDIR /app
 RUN groupadd --system --gid 10001 aegiscore-ai \
+    && groupadd --system --gid 2000 aegiscore-parser-spool \
     && useradd --system --uid 10001 --gid 10001 \
-      --home-dir /nonexistent --shell /usr/sbin/nologin aegiscore-ai
+      --home-dir /nonexistent --shell /usr/sbin/nologin aegiscore-ai \
+    && usermod --append --groups aegiscore-parser-spool aegiscore-ai \
+    && install -d --owner=root --group=2000 --mode=0710 /var/spool/aegiscore \
+    && install -d --owner=root --group=2000 --mode=2770 \
+      /var/spool/aegiscore/parser-input \
+      /var/spool/aegiscore/parser-output
 COPY --from=build /opt/venv /opt/venv
 COPY app ./app
 COPY alembic ./alembic

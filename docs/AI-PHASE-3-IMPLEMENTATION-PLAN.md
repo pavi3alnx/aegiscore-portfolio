@@ -20,6 +20,17 @@ files. Those deployment prerequisites remain pending; the local Compose DSN
 files were absent when reviewed. No AI service may fall back to Prisma/API
 credentials or the public schema.
 
+**Implementation status on `feature/ai-phase-3-implementation`:** Tasks 1 and 2
+are committed and pushed. Task 3 is committed as
+`0f783f35ce247077a6105692dd205ca8364a0a7e`; its fresh/repeat PostgreSQL 17,
+privilege, and AI unit/evaluation checks passed. Task 4 is implemented in the
+current worktree but is not committed or pushed yet. Its parser worker uses
+`pypdf==7.4.2` (BSD-3-Clause) for PDF and standard-library ZIP/XML parsing for
+DOCX; TXT is strict UTF-8. Worker tests, isolated spool smoke, worker checks,
+and Linux AI unit/evaluation tests have passed as recorded below. Admin upload,
+database lease integration, parse-result persistence, and chunking are not
+implemented; those remain later-task work.
+
 Implementation order follows the dependency graph below. Task 1 decisions and
 Task 2's disposable database baseline are gates. Once they pass, parser
 isolation and schema work can proceed in parallel; chunking precedes final admin
@@ -265,9 +276,14 @@ Compose worker service and spool mounts; parser unit/security tests.
 network/image baseline. It can proceed in parallel with Task 3 after those
 interfaces are accepted.
 
-**Implementation details:** Accept PDF, DOCX and UTF-8 text. Use fixed local
-parsers; no OCR, external fetch, embedded file extraction, script execution,
-shell arguments from content, or generic converter plugin. Run a separate
+**Implementation details:** Accept PDF, DOCX and UTF-8 text. The implemented
+worker pins `pypdf==7.4.2` (BSD-3-Clause) for PDF. DOCX uses the Python standard
+library `zipfile` and `xml.etree.ElementTree`; it checks member paths, duplicate
+names, encryption flags, entry count, expansion ratio, total uncompressed size,
+and rejects DTD/entity declarations before parsing. No archive members are
+extracted to disk. TXT uses strict UTF-8. Use fixed local parsers; no OCR,
+external fetch, embedded file extraction, script execution, shell arguments
+from content, or generic converter plugin. Run a separate
 non-root, read-only container with no network, no DB/provider/service secrets,
 bounded tmpfs, CPU/memory/pids/time and concurrency one. The database processing
 run owns the lease; the file spool never claims work. FastAPI writes a
@@ -301,9 +317,21 @@ preserves page and section evidence boundaries and is accepted only for its
 exact digest/version/tool/fence.
 
 **Required tests:** Synthetic valid PDF/DOCX/TXT; invalid signature/MIME mismatch;
-encrypted, malformed, oversized, decompression-bomb-like and hostile-link/PDF
-cases; worker network denial and secret absence; timeout/crash/duplicate-task
-recovery; output schema/hash mismatch.
+encrypted, malformed, oversized, decompression-bomb-like, archive traversal,
+symlink, hostile-link/PDF, timeout and oversized-output cases; worker network
+denial and secret absence; duplicate delivery, stale-fence and recovery;
+output schema/hash mismatch.
+
+**Task 4 verification performed:** 21 parser-worker tests passed in a
+non-root, no-network, read-only-root Linux container; worker Ruff lint, Ruff
+format, and strict mypy passed. A synthetic TXT end-to-end spool stage, worker
+parse, API-side result validation, acknowledgement, and cleanup smoke passed
+with isolated temporary volumes. Worker and AI service Docker images built;
+Compose configuration validation passed. The AI unit/evaluation suite passed
+74 tests in a Linux container. No AI PostgreSQL migration/integration tests,
+HTTP upload routes, database lease persistence, or full Compose application
+startup were performed for Task 4. Production uploads remain gated by the
+recorded owner/security decisions.
 
 **Suggested commit:** `feat(ai): isolate policy document parsing`
 
