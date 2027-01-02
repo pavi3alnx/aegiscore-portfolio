@@ -1,0 +1,60 @@
+{
+  "dataset_version": "phase4-deterministic-risk-v1",
+  "split": "locked-evaluation",
+  "owner": "AegisCore project owner",
+  "synthetic_only": true,
+  "cases": [
+    {
+      "id": "risk-expense-relative-outlier-001",
+      "request_type": "EXPENSE",
+      "amount": "450.00",
+      "comparable_amount_count": 4,
+      "median_amount": "100.00",
+      "same_amount_count": 0,
+      "exact_reason_match_count": 0,
+      "policy_status": "insufficient_evidence",
+      "expected_finding_codes": ["financial.amount.relative_outlier"],
+      "expected_risk_level": "MEDIUM",
+      "expected_evidence_status": "partial"
+    },
+    {
+      "id": "risk-access-repeat-pattern-001",
+      "request_type": "ACCESS",
+      "amount": "100.00",
+      "comparable_amount_count": 1,
+      "median_amount": "100.00",
+      "same_amount_count": 1,
+      "exact_reason_match_count": 1,
+      "policy_status": "insufficient_evidence",
+      "expected_finding_codes": ["history.possible_duplicate_pattern"],
+      "expected_risk_level": "MEDIUM",
+      "expected_evidence_status": "partial"
+    },
+    {
+      "id": "risk-policy-sources-conflict-001",
+      "request_type": "EXPENSE",
+      "amount": "150.00",
+      "comparable_amount_count": 0,
+      "median_amount": null,
+      "same_amount_count": 0,
+      "exact_reason_match_count": 0,
+      "policy_status": "conflicting_sources",
+      "expected_finding_codes": ["policy.authoritative_sources.conflict"],
+      "expected_risk_level": "MEDIUM",
+      "expected_evidence_status": "partial"
+    },
+    {
+      "id": "risk-insufficient-evidence-001",
+      "request_type": "ACCESS",
+      "amount": "1.00",
+      "comparable_amount_count": 0,
+      "median_amount": null,
+      "same_amount_count": 0,
+      "exact_reason_match_count": 0,
+      "policy_status": "insufficient_evidence",
+      "expected_finding_codes": [],
+      "expected_risk_level": "LOW",
+      "expected_evidence_status": "insufficient"
+    }
+  ]
+}

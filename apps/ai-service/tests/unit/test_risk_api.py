@@ -17,7 +17,12 @@ os.environ.setdefault("AI_PROVIDER", "stub")
 from app.auth.express_client import SessionRejectedError
 from app.main import create_app
 from app.policies.retrieval import RetrievalResult, RetrievalStatus
-from app.risk.models import ResolvedRiskContext, RiskLevel
+from app.risk.models import (
+    HistoricalAggregate,
+    ResolvedRiskContext,
+    RiskLevel,
+    RiskRequestContext,
+)
 from app.risk.repository import RiskExecutionClaim
 from app.settings import Settings
 
@@ -25,30 +30,34 @@ from app.settings import Settings
 def _context(request_id: Any) -> ResolvedRiskContext:
     now = datetime.now(UTC)
     return ResolvedRiskContext(
-        request={
-            "requestId": request_id,
-            "requesterId": uuid4(),
-            "requestVersion": 1,
-            "status": "PENDING",
-            "type": "EXPENSE",
-            "category": "Travel",
-            "reason": "Synthetic travel request",
-            "amount": "100.00",
-            "submittedAt": now - timedelta(minutes=1),
-            "validUntil": now + timedelta(seconds=20),
-        },
-        history={
-            "lookbackDays": 365,
-            "sampleCount": 0,
-            "comparableAmountCount": 0,
-            "sameAmountCount": 0,
-            "exactReasonMatchCount": 0,
-            "sampleTruncated": False,
-            "medianAmount": None,
-            "maximumAmount": None,
-            "windowStart": now - timedelta(days=365),
-            "windowEnd": now,
-        },
+        request=RiskRequestContext.model_validate(
+            {
+                "requestId": request_id,
+                "requesterId": uuid4(),
+                "requestVersion": 1,
+                "status": "PENDING",
+                "type": "EXPENSE",
+                "category": "Travel",
+                "reason": "Synthetic travel request",
+                "amount": "100.00",
+                "submittedAt": now - timedelta(minutes=1),
+                "validUntil": now + timedelta(seconds=20),
+            }
+        ),
+        history=HistoricalAggregate.model_validate(
+            {
+                "lookbackDays": 365,
+                "sampleCount": 0,
+                "comparableAmountCount": 0,
+                "sameAmountCount": 0,
+                "exactReasonMatchCount": 0,
+                "sampleTruncated": False,
+                "medianAmount": None,
+                "maximumAmount": None,
+                "windowStart": now - timedelta(days=365),
+                "windowEnd": now,
+            }
+        ),
     )
 
 
@@ -57,6 +66,10 @@ class _Connection:
 
     def close(self) -> None:
         pass
+
+
+def _connection_factory() -> Any:
+    return _Connection()
 
 
 def test_risk_route_authenticates_rechecks_context_and_returns_advisory(
@@ -105,7 +118,7 @@ def test_risk_route_authenticates_rechecks_context_and_returns_advisory(
     app = create_app(
         Settings(provider="stub", risk_analysis_enabled=True),
         resolver=Resolver(),
-        connection_factory=_Connection,
+        connection_factory=_connection_factory,
     )
 
     async def perform() -> httpx.Response:
@@ -138,7 +151,7 @@ def test_risk_route_rejects_browser_supplied_request_facts() -> None:
     app = create_app(
         Settings(provider="stub", risk_analysis_enabled=True),
         resolver=SimpleNamespace(),
-        connection_factory=_Connection,
+        connection_factory=_connection_factory,
     )
 
     async def perform() -> httpx.Response:
@@ -159,7 +172,7 @@ def test_risk_route_is_disabled_by_default() -> None:
     app = create_app(
         Settings(provider="stub"),
         resolver=SimpleNamespace(),
-        connection_factory=_Connection,
+        connection_factory=_connection_factory,
     )
 
     async def perform() -> httpx.Response:
@@ -188,7 +201,7 @@ def test_risk_route_rejects_revoked_session() -> None:
     app = create_app(
         Settings(provider="stub", risk_analysis_enabled=True),
         resolver=Resolver(),
-        connection_factory=_Connection,
+        connection_factory=_connection_factory,
     )
 
     async def perform() -> httpx.Response:
@@ -207,3 +220,72 @@ def test_risk_route_rejects_revoked_session() -> None:
     response = asyncio.run(perform())
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "UNAUTHENTICATED"
+
+
+def test_risk_route_discards_result_when_context_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request_id = uuid4()
+    initial = _context(request_id)
+    updated = initial.model_copy(
+        update={"request": initial.request.model_copy(update={"request_version": 2})}
+    )
+    execution_id = uuid4()
+    failures: list[str] = []
+
+    class Resolver:
+        calls = 0
+
+        async def resolve_session(self, **_kwargs: str) -> SimpleNamespace:
+            return SimpleNamespace(user_id=uuid4())
+
+        async def resolve_risk_context(self, **_kwargs: Any) -> ResolvedRiskContext:
+            self.calls += 1
+            return initial if self.calls == 1 else updated
+
+    class Retrieval:
+        def __init__(self, _connection: object) -> None:
+            pass
+
+        def retrieve(self, _query: str, _scope: object) -> RetrievalResult:
+            return RetrievalResult(RetrievalStatus.INSUFFICIENT_EVIDENCE, ())
+
+    class Repository:
+        def __init__(self, _connection: object) -> None:
+            pass
+
+        def begin_or_replay(self, *_args: Any, **_kwargs: Any) -> RiskExecutionClaim:
+            return RiskExecutionClaim(execution_id, "a" * 64, None)
+
+        def fail(self, _execution_id: Any, code: str) -> bool:
+            failures.append(code)
+            return True
+
+        def complete(self, _response: Any) -> Any:
+            raise AssertionError("changed request context must not be persisted")
+
+    monkeypatch.setattr("app.risk.api.PolicyRetrievalRepository", Retrieval)
+    monkeypatch.setattr("app.risk.api.RiskAnalysisRepository", Repository)
+    app = create_app(
+        Settings(provider="stub", risk_analysis_enabled=True),
+        resolver=Resolver(),
+        connection_factory=_connection_factory,
+    )
+
+    async def perform() -> httpx.Response:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            return await client.post(
+                f"/ai/v1/requests/{request_id}/risk-analysis",
+                headers={
+                    "Cookie": "__Host-aegiscore=synthetic-session-token",
+                    "Origin": "https://portfolio.example",
+                    "X-CSRF-Token": "c" * 43,
+                },
+            )
+
+    response = asyncio.run(perform())
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "REQUEST_CONTEXT_CHANGED"
+    assert failures == ["request_context_changed"]

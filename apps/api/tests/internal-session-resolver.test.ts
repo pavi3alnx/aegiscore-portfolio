@@ -240,6 +240,37 @@ test("private session resolver enforces the service and cookie trust contract", 
         .send({ requestId: requestRow.id })
         .expect(404);
       assert.equal(historyQueries, 0);
+
+      const outsider = await prisma.user.findFirstOrThrow({
+        where: {
+          id: { not: requestRow.requesterId },
+          roles: { some: { role: { name: "APPROVER" } } },
+          assignments: { none: { requestId: requestRow.id } },
+        },
+        select: { id: true },
+      });
+      const outsiderSession = cookieFor(outsider.id);
+      await request(resolver())
+        .post("/internal/v1/requests/risk-context")
+        .set(serviceHeaders())
+        .set("Cookie", outsiderSession.cookie)
+        .set("Origin", authConfig.webOrigin)
+        .set("X-CSRF-Token", outsiderSession.csrf)
+        .send({ requestId: requestRow.id })
+        .expect(404);
+
+      await request(resolver())
+        .post("/internal/v1/requests/risk-context")
+        .set(serviceHeaders())
+        .set("Cookie", approverSession.cookie)
+        .set("Origin", authConfig.webOrigin)
+        .set("X-CSRF-Token", approverSession.csrf)
+        .send({
+          requestId: requestRow.id,
+          requesterId: user.id,
+          roles: ["ADMIN"],
+        })
+        .expect(400);
     },
   );
 
