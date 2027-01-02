@@ -159,14 +159,27 @@ def _grant_ai_runtime_privileges(roles: TestDatabaseRoles) -> None:
                     sql.Identifier(RUNTIME_ROLE)
                 )
             )
-            for table in (
+            tables: tuple[str, ...] = (
                 "conversation",
                 "message",
                 "draft_version",
                 "ai_run",
                 "client_request_replay",
                 "submission_attempt",
-            ):
+            )
+            risk_tables = (
+                "risk_analysis_run",
+                "risk_finding",
+                "risk_evidence",
+            )
+            cursor.execute("SELECT to_regclass('ai.risk_analysis_run')")
+            risk_table_row = cursor.fetchone()
+            has_risk_tables = (
+                risk_table_row is not None and risk_table_row[0] is not None
+            )
+            if has_risk_tables:
+                tables += risk_tables
+            for table in tables:
                 cursor.execute(
                     sql.SQL("GRANT SELECT, INSERT ON ai.{} TO {}").format(
                         sql.Identifier(table), sql.Identifier(RUNTIME_ROLE)
@@ -192,6 +205,15 @@ def _grant_ai_runtime_privileges(roles: TestDatabaseRoles) -> None:
                 "client_request_replay": ("status", "response", "expires_at"),
                 "submission_attempt": ("status", "express_response", "updated_at"),
             }
+            if has_risk_tables:
+                updates["risk_analysis_run"] = (
+                    "status",
+                    "risk_level",
+                    "score",
+                    "evidence_status",
+                    "safe_failure_code",
+                    "completed_at",
+                )
             for table, columns in updates.items():
                 identifiers = sql.SQL(", ").join(
                     sql.Identifier(column) for column in columns

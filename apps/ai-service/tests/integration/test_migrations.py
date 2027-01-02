@@ -127,7 +127,7 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     command.upgrade(config, "head")
     runtime_privilege_granter()
     _assert_ai_schema_and_revision(
-        isolated_ai_test_database, public_tables_before, "20261230_0007"
+        isolated_ai_test_database, public_tables_before, "20270102_0008"
     )
     _assert_runtime_role_is_restricted(
         isolated_ai_test_roles, include_policy_tables=True
@@ -138,7 +138,7 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     # A second upgrade at head must be a safe no-op before downgrade coverage.
     command.upgrade(config, "head")
     _assert_ai_schema_and_revision(
-        isolated_ai_test_database, public_tables_before, "20261230_0007"
+        isolated_ai_test_database, public_tables_before, "20270102_0008"
     )
 
     # Exercise the prior-revision-to-head upgrade on the same disposable database.
@@ -153,7 +153,7 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     command.upgrade(config, "head")
     runtime_privilege_granter()
     _assert_ai_schema_and_revision(
-        isolated_ai_test_database, public_tables_before, "20261230_0007"
+        isolated_ai_test_database, public_tables_before, "20270102_0008"
     )
     _assert_runtime_role_is_restricted(
         isolated_ai_test_roles, include_policy_tables=True
@@ -171,8 +171,9 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     ):
         command.downgrade(config, "20261229_0003")
     _assert_ai_schema_and_revision(
-        isolated_ai_test_database, public_tables_before, "20261230_0007"
+        isolated_ai_test_database, public_tables_before, "20270102_0008"
     )
+    _exercise_risk_schema(isolated_ai_test_roles)
 
 
 def _exercise_admin_policy_lifecycle(roles: Any) -> None:
@@ -1915,6 +1916,104 @@ def _assert_ai_schema_and_revision(
             "submission_attempt",
             "alembic_version",
         }.issubset(ai_tables)
+    if expected_revision == "20270102_0008":
+        assert {"risk_analysis_run", "risk_finding", "risk_evidence"}.issubset(
+            ai_tables
+        )
+
+
+def _exercise_risk_schema(roles: Any) -> None:
+    """Verify risk rows persist in ai and remain replay-safe/append-only."""
+
+    execution_id = uuid4()
+    request_id = uuid4()
+    requester_id = uuid4()
+    actor_id = uuid4()
+    finding_id = uuid4()
+    observed_at = datetime.now(UTC)
+    with psycopg.connect(roles.runtime_url) as connection:
+        assert_ai_test_database(connection)
+        connection.commit()
+        connection.autocommit = True
+        connection.execute(
+            """
+            INSERT INTO ai.risk_analysis_run (
+                id, request_id, requester_id, requested_by, request_version,
+                ruleset_version, input_sha256, status, risk_level, score,
+                evidence_status, completed_at
+            ) VALUES (%s, %s, %s, %s, 1, 'risk-rules-v1', %s, 'SUCCEEDED',
+                'LOW', 0, 'complete', %s)
+            """,
+            (
+                execution_id,
+                request_id,
+                requester_id,
+                actor_id,
+                "a" * 64,
+                observed_at,
+            ),
+        )
+        connection.execute(
+            """
+            INSERT INTO ai.risk_finding (
+                id, execution_id, finding_code, rule_version, risk_level,
+                reason, observed_at
+            ) VALUES (%s, %s, 'request.context.valid', 'risk-rules-v1',
+                'LOW', 'Request context was validated.', %s)
+            """,
+            (finding_id, execution_id, observed_at),
+        )
+        connection.execute(
+            """
+            INSERT INTO ai.risk_evidence (
+                id, finding_id, evidence_kind, source_reference, observed_at,
+                safe_value
+            ) VALUES (%s, %s, 'REQUEST_FIELD', 'status', %s, 'PENDING')
+            """,
+            (uuid4(), finding_id, observed_at),
+        )
+        assert connection.execute(
+            "SELECT status, risk_level, score FROM ai.risk_analysis_run WHERE id = %s",
+            (execution_id,),
+        ).fetchone() == ("SUCCEEDED", "LOW", 0)
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            with connection.transaction():
+                connection.execute(
+                    """
+                    INSERT INTO ai.risk_analysis_run (
+                        id, request_id, requester_id, requested_by, request_version,
+                        ruleset_version, input_sha256, status
+                    ) VALUES (%s, %s, %s, %s, 1, 'risk-rules-v1', %s, 'RUNNING')
+                    """,
+                    (uuid4(), request_id, requester_id, actor_id, "a" * 64),
+                )
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            connection.execute(
+                "UPDATE ai.risk_finding SET reason = 'changed' WHERE id = %s",
+                (finding_id,),
+            )
+            connection.rollback()
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            connection.execute(
+                "DELETE FROM ai.risk_evidence WHERE finding_id = %s",
+                (finding_id,),
+            )
+            connection.rollback()
+        privileges = connection.execute(
+            """
+            SELECT has_table_privilege(%s, 'ai.risk_analysis_run', 'SELECT'),
+                has_table_privilege(%s, 'ai.risk_analysis_run', 'INSERT'),
+                has_column_privilege(%s, 'ai.risk_analysis_run', 'status', 'UPDATE'),
+                has_column_privilege(
+                    %s, 'ai.risk_analysis_run', 'request_id', 'UPDATE'
+                ),
+                has_table_privilege(%s, 'ai.risk_finding', 'UPDATE'),
+                has_table_privilege(%s, 'ai.risk_finding', 'DELETE'),
+                has_table_privilege(%s, 'ai.risk_evidence', 'TRUNCATE')
+            """,
+            (roles.runtime_role,) * 7,
+        ).fetchone()
+        assert privileges == (True, True, True, False, False, False, False)
 
 
 def _assert_runtime_role_is_restricted(
@@ -1978,6 +2077,9 @@ def _assert_runtime_role_is_restricted(
                     "policy_admin_event",
                     "embedding_profile",
                     "policy_extracted_unit",
+                    "risk_analysis_run",
+                    "risk_finding",
+                    "risk_evidence",
                 }
             )
         assert accessed_tables == expected_accessed_tables
@@ -2008,6 +2110,20 @@ def _assert_runtime_role_is_restricted(
             "ai.client_request_replay": {"request_fingerprint", "status"},
             "ai.submission_attempt": {"exact_payload", "status"},
         }
+        if include_policy_tables:
+            allowed_update_columns["ai.risk_analysis_run"] = {
+                "status",
+                "risk_level",
+                "score",
+                "evidence_status",
+                "safe_failure_code",
+                "completed_at",
+            }
+            columns_by_table["ai.risk_analysis_run"] = {
+                "request_id",
+                "input_sha256",
+                "status",
+            }
         for table, columns in columns_by_table.items():
             for column in columns:
                 actual = connection.execute(
