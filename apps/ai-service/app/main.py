@@ -79,6 +79,7 @@ from app.policies.explanations import (
 )
 from app.policies.ingestion import PolicyIngestionService
 from app.policies.spool import ParserSpool
+from app.risk.api import RiskApiFailure, build_risk_router
 from app.settings import Settings, load_settings
 
 _CSRF_PATTERN = re.compile(r"^[A-Za-z0-9_-]{32,256}$")
@@ -332,6 +333,16 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.exception_handler(RiskApiFailure)
+    async def risk_api_failure_handler(
+        _request: Request, error: RiskApiFailure
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=error.status,
+            content={"error": {"code": error.code, "message": error.message}},
+            headers={"Cache-Control": "no-store"},
+        )
+
     app.include_router(
         build_policy_router(
             settings=settings,
@@ -342,6 +353,13 @@ def create_app(
     )
     app.include_router(
         build_explanation_router(
+            settings=settings,
+            get_resolver=get_resolver,
+            get_connection=get_connection,
+        )
+    )
+    app.include_router(
+        build_risk_router(
             settings=settings,
             get_resolver=get_resolver,
             get_connection=get_connection,

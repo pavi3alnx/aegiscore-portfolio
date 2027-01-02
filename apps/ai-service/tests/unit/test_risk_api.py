@@ -1,0 +1,209 @@
+"""Authenticated contract tests for the risk analysis endpoint."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any
+from uuid import uuid4
+
+import httpx
+import pytest
+
+os.environ.setdefault("AI_PROVIDER", "stub")
+
+from app.auth.express_client import SessionRejectedError
+from app.main import create_app
+from app.policies.retrieval import RetrievalResult, RetrievalStatus
+from app.risk.models import ResolvedRiskContext, RiskLevel
+from app.risk.repository import RiskExecutionClaim
+from app.settings import Settings
+
+
+def _context(request_id: Any) -> ResolvedRiskContext:
+    now = datetime.now(UTC)
+    return ResolvedRiskContext(
+        request={
+            "requestId": request_id,
+            "requesterId": uuid4(),
+            "requestVersion": 1,
+            "status": "PENDING",
+            "type": "EXPENSE",
+            "category": "Travel",
+            "reason": "Synthetic travel request",
+            "amount": "100.00",
+            "submittedAt": now - timedelta(minutes=1),
+            "validUntil": now + timedelta(seconds=20),
+        },
+        history={
+            "lookbackDays": 365,
+            "sampleCount": 0,
+            "comparableAmountCount": 0,
+            "sameAmountCount": 0,
+            "exactReasonMatchCount": 0,
+            "sampleTruncated": False,
+            "medianAmount": None,
+            "maximumAmount": None,
+            "windowStart": now - timedelta(days=365),
+            "windowEnd": now,
+        },
+    )
+
+
+class _Connection:
+    autocommit = False
+
+    def close(self) -> None:
+        pass
+
+
+def test_risk_route_authenticates_rechecks_context_and_returns_advisory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request_id = uuid4()
+    context = _context(request_id)
+    execution_id = uuid4()
+    calls = {"session": 0, "context": 0, "claim": 0, "complete": 0}
+
+    class Resolver:
+        async def resolve_session(self, **kwargs: str) -> SimpleNamespace:
+            calls["session"] += 1
+            assert kwargs["origin"] == "https://portfolio.example"
+            return SimpleNamespace(user_id=uuid4())
+
+        async def resolve_risk_context(self, **kwargs: Any) -> ResolvedRiskContext:
+            calls["context"] += 1
+            assert kwargs["request_id"] == request_id
+            return context
+
+    class Retrieval:
+        def __init__(self, _connection: object) -> None:
+            pass
+
+        def retrieve(self, _query: str, _scope: object) -> RetrievalResult:
+            return RetrievalResult(RetrievalStatus.INSUFFICIENT_EVIDENCE, ())
+
+    class Repository:
+        def __init__(self, _connection: object) -> None:
+            pass
+
+        def begin_or_replay(self, _context: object, _policy: object, **_kwargs: Any):
+            calls["claim"] += 1
+            return RiskExecutionClaim(execution_id, "a" * 64, None)
+
+        def complete(self, response: Any) -> Any:
+            calls["complete"] += 1
+            return response
+
+        def fail(self, *_args: Any) -> bool:
+            raise AssertionError("successful request must not be failed")
+
+    monkeypatch.setattr("app.risk.api.PolicyRetrievalRepository", Retrieval)
+    monkeypatch.setattr("app.risk.api.RiskAnalysisRepository", Repository)
+    app = create_app(
+        Settings(provider="stub", risk_analysis_enabled=True),
+        resolver=Resolver(),
+        connection_factory=_Connection,
+    )
+
+    async def perform() -> httpx.Response:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            return await client.post(
+                f"/ai/v1/requests/{request_id}/risk-analysis",
+                headers={
+                    "Cookie": "__Host-aegiscore=synthetic-session-token",
+                    "Origin": "https://portfolio.example",
+                    "X-CSRF-Token": "c" * 43,
+                },
+            )
+
+    response = asyncio.run(perform())
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["executionId"] == str(execution_id)
+    assert body["requestId"] == str(request_id)
+    assert body["advisory"] is True
+    assert body["riskLevel"] == RiskLevel.LOW
+    assert body["evidenceStatus"] == "insufficient"
+    assert body["findings"] == []
+    assert response.headers["cache-control"] == "no-store"
+    assert calls == {"session": 1, "context": 2, "claim": 1, "complete": 1}
+
+
+def test_risk_route_rejects_browser_supplied_request_facts() -> None:
+    app = create_app(
+        Settings(provider="stub", risk_analysis_enabled=True),
+        resolver=SimpleNamespace(),
+        connection_factory=_Connection,
+    )
+
+    async def perform() -> httpx.Response:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            return await client.post(
+                f"/ai/v1/requests/{uuid4()}/risk-analysis",
+                json={"amount": "1.00", "category": "Travel"},
+            )
+
+    response = asyncio.run(perform())
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "INVALID_INPUT"
+
+
+def test_risk_route_is_disabled_by_default() -> None:
+    app = create_app(
+        Settings(provider="stub"),
+        resolver=SimpleNamespace(),
+        connection_factory=_Connection,
+    )
+
+    async def perform() -> httpx.Response:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            return await client.post(
+                f"/ai/v1/requests/{uuid4()}/risk-analysis",
+                headers={
+                    "Cookie": "__Host-aegiscore=synthetic-session-token",
+                    "Origin": "https://portfolio.example",
+                    "X-CSRF-Token": "c" * 43,
+                },
+            )
+
+    response = asyncio.run(perform())
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "NOT_FOUND"
+
+
+def test_risk_route_rejects_revoked_session() -> None:
+    class Resolver:
+        async def resolve_session(self, **_kwargs: str) -> None:
+            raise SessionRejectedError("synthetic rejection")
+
+    app = create_app(
+        Settings(provider="stub", risk_analysis_enabled=True),
+        resolver=Resolver(),
+        connection_factory=_Connection,
+    )
+
+    async def perform() -> httpx.Response:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            return await client.post(
+                f"/ai/v1/requests/{uuid4()}/risk-analysis",
+                headers={
+                    "Cookie": "__Host-aegiscore=synthetic-session-token",
+                    "Origin": "https://portfolio.example",
+                    "X-CSRF-Token": "c" * 43,
+                },
+            )
+
+    response = asyncio.run(perform())
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "UNAUTHENTICATED"
