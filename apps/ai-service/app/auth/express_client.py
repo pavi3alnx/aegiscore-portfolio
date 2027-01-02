@@ -16,9 +16,12 @@ from uuid import UUID, uuid4
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
+from app.risk.models import ResolvedRiskContext
+
 _RESOLVER_HOST = "aegiscore-api-internal"
 _RESOLVER_PATH = "/internal/v1/session/resolve"
 _POLICY_CONTEXT_PATH = "/internal/v1/requests/policy-context"
+_RISK_CONTEXT_PATH = "/internal/v1/requests/risk-context"
 _COOKIE_NAME = "__Host-aegiscore"
 _SERVICE_ID = "ai-service"
 _JWT_PATTERN = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2}$")
@@ -283,6 +286,7 @@ class ExpressSessionResolver:
         self.tls_context = build_tls_context(config.ca_file)
         self._url = f"{config.origin.rstrip('/')}{_RESOLVER_PATH}"
         self._policy_context_url = f"{config.origin.rstrip('/')}{_POLICY_CONTEXT_PATH}"
+        self._risk_context_url = f"{config.origin.rstrip('/')}{_RISK_CONTEXT_PATH}"
         self._client = httpx.AsyncClient(
             verify=self.tls_context,
             timeout=httpx.Timeout(config.timeout_seconds),
@@ -436,6 +440,82 @@ class ExpressSessionResolver:
             return ResolvedPolicyContext.model_validate_json(bytes(body))
         except (ValueError, TypeError):
             raise ResolverProtocolError("Express request context is invalid") from None
+
+    async def resolve_risk_context(
+        self,
+        *,
+        request_id: UUID,
+        cookie_header: str,
+        origin: str,
+        csrf_token: str,
+    ) -> ResolvedRiskContext:
+        """Resolve one request and minimized history aggregate from Express."""
+
+        cookie = _session_cookie(cookie_header)
+        if origin != self._config.web_origin:
+            raise SessionRejectedError("Browser origin is not allowed")
+        if not _CSRF_PATTERN.fullmatch(csrf_token):
+            raise SessionRejectedError("Browser session could not be verified")
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Cookie": cookie,
+            "Origin": origin,
+            "X-Aegis-Service-ID": self._config.service_id,
+            "X-Aegis-Service-Key-ID": self._config.key_id,
+            "X-Aegis-Service-Credential": self._credential,
+            "X-CSRF-Token": csrf_token,
+            "X-Correlation-ID": str(uuid4()),
+        }
+        try:
+            async with self._client.stream(
+                "POST",
+                self._risk_context_url,
+                headers=headers,
+                json={"requestId": str(request_id)},
+            ) as response:
+                if response.status_code in (401, 403):
+                    raise SessionRejectedError("Express rejected the browser session")
+                if response.status_code == 404:
+                    raise RequestContextNotFoundError(
+                        "Express did not expose the requested request"
+                    )
+                if response.status_code != 200:
+                    raise ResolverUnavailableError(
+                        "Express risk-context resolver is unavailable"
+                    )
+                cache_control = response.headers.get("cache-control", "").lower()
+                if "no-store" not in {
+                    value.strip() for value in cache_control.split(",")
+                }:
+                    raise ResolverProtocolError(
+                        "Express risk context response is not cache safe"
+                    )
+                if (
+                    response.headers.get("content-type", "")
+                    .split(";", 1)[0]
+                    .strip()
+                    .lower()
+                    != "application/json"
+                ):
+                    raise ResolverProtocolError(
+                        "Express risk context response content type is invalid"
+                    )
+                body = bytearray()
+                async for chunk in response.aiter_bytes():
+                    if len(body) + len(chunk) > 16_384:
+                        raise ResolverProtocolError(
+                            "Express risk context response is too large"
+                        )
+                    body.extend(chunk)
+        except httpx.HTTPError:
+            raise ResolverUnavailableError(
+                "Express risk-context resolver is unavailable"
+            ) from None
+        try:
+            return ResolvedRiskContext.model_validate_json(bytes(body))
+        except (ValueError, TypeError):
+            raise ResolverProtocolError("Express risk context is invalid") from None
 
     async def aclose(self) -> None:
         await self._client.aclose()

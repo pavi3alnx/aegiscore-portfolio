@@ -75,6 +75,7 @@ class HistoricalAggregate(BaseModel):
     exact_reason_match_count: StrictInt = Field(
         ge=0, le=500, alias="exactReasonMatchCount"
     )
+    sample_truncated: bool = Field(alias="sampleTruncated")
     median_amount: StrictStr | None = Field(default=None, alias="medianAmount")
     maximum_amount: StrictStr | None = Field(default=None, alias="maximumAmount")
     window_start: datetime = Field(alias="windowStart")
@@ -98,9 +99,20 @@ class HistoricalAggregate(BaseModel):
             raise ValueError("history window must be UTC")
         if self.exact_reason_match_count > self.sample_count:
             raise ValueError("reason-match count exceeds history sample count")
+        if self.sample_truncated and self.sample_count != 500:
+            raise ValueError("truncated history must contain the full bounded sample")
         if self.window_end <= self.window_start:
             raise ValueError("history window is invalid")
         return self
+
+
+class ResolvedRiskContext(BaseModel):
+    """One short-lived request projection and its Express-authorized summary."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    request: RiskRequestContext
+    history: HistoricalAggregate
 
 
 class RiskEvidence(BaseModel):

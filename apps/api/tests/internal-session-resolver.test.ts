@@ -151,7 +151,97 @@ test("private session resolver enforces the service and cookie trust contract", 
       .post("/internal/v1/requests/policy-context")
       .set(serviceHeaders())
       .expect(404);
+    await request(createApp(prisma, authConfig))
+      .post("/internal/v1/requests/risk-context")
+      .set(serviceHeaders())
+      .expect(404);
   });
+
+  await t.test(
+    "risk context authorizes the current approver before returning bounded same-requester history",
+    async () => {
+      const requestRow = await prisma.request.findFirstOrThrow({
+        where: {
+          status: "PENDING",
+          activeStage: { not: null },
+          assignments: { some: { decision: null } },
+        },
+        orderBy: { submittedAt: "desc" },
+        select: {
+          id: true,
+          requesterId: true,
+          version: true,
+          type: true,
+          category: true,
+          reason: true,
+          amount: true,
+          submittedAt: true,
+          activeStage: true,
+          assignments: {
+            where: { decision: null },
+            select: { approverId: true, stage: true },
+          },
+        },
+      });
+      const assignment = requestRow.assignments.find(
+        (candidate) => candidate.stage === requestRow.activeStage,
+      );
+      assert(assignment, "fixture must have a current pending approver");
+      const approverSession = cookieFor(assignment.approverId);
+      const response = await request(resolver())
+        .post("/internal/v1/requests/risk-context")
+        .set(serviceHeaders())
+        .set("Cookie", approverSession.cookie)
+        .set("Origin", authConfig.webOrigin)
+        .set("X-CSRF-Token", approverSession.csrf)
+        .send({ requestId: requestRow.id })
+        .expect(200);
+      assert.equal(response.body.request.requestId, requestRow.id);
+      assert.equal(response.body.request.requesterId, requestRow.requesterId);
+      assert.equal(response.body.request.requestVersion, requestRow.version);
+      assert.equal(response.body.request.status, "PENDING");
+      assert.equal(response.body.request.type, requestRow.type);
+      assert.equal(response.body.request.category, requestRow.category);
+      assert.equal(response.body.request.reason, requestRow.reason);
+      assert.equal(response.body.request.amount, requestRow.amount.toFixed(2));
+      assert(response.body.history.sampleCount <= 500);
+      assert.equal(response.headers["cache-control"], "no-store");
+      assert.equal("priorRequestIds" in response.body.history, false);
+      assert.equal("priorReasons" in response.body.history, false);
+
+      const requesterSession = cookieFor(requestRow.requesterId);
+      let historyQueries = 0;
+      const requestDelegate = new Proxy(prisma.request, {
+        get(target, property, receiver) {
+          if (property === "findMany")
+            return async () => {
+              historyQueries += 1;
+              throw new Error(
+                "historical rows were queried before authorization",
+              );
+            };
+          const value = Reflect.get(target, property, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      const guardedDb = new Proxy(prisma, {
+        get(target, property) {
+          if (property === "request") return requestDelegate;
+          const value = Reflect.get(target, property, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      await request(resolver(guardedDb))
+        .post("/internal/v1/requests/risk-context")
+        .set(serviceHeaders())
+        .set("Cookie", requesterSession.cookie)
+        .set("Origin", authConfig.webOrigin)
+        .set("X-CSRF-Token", requesterSession.csrf)
+        .send({ requestId: requestRow.id })
+        .expect(404);
+      assert.equal(historyQueries, 0);
+    },
+  );
 
   await t.test(
     "policy context matches request-history visibility and returns only bounded request facts",

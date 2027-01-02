@@ -39,6 +39,7 @@ def _history(*, count: int = 4, median: str | None = "100") -> HistoricalAggrega
             "comparableAmountCount": count,
             "sameAmountCount": 0,
             "exactReasonMatchCount": 0,
+            "sampleTruncated": False,
             "medianAmount": median,
             "maximumAmount": "250",
             "windowStart": now - timedelta(days=365),
