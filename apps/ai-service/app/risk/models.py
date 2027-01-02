@@ -127,7 +127,10 @@ class RiskEvidence(BaseModel):
             or self.observed_at.utcoffset() != UTC.utcoffset(self.observed_at)
         ):
             raise ValueError("evidence timestamp must be UTC")
-        if self.kind is RiskEvidenceKind.POLICY_CHUNK:
+        if self.kind in (
+            RiskEvidenceKind.POLICY_CHUNK,
+            RiskEvidenceKind.POLICY_CONFLICT,
+        ):
             if (
                 self.policy_document_id is None
                 or self.policy_version_id is None
