@@ -7,7 +7,7 @@ import math
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, BrokenBarrierError
 from time import perf_counter, sleep
 from types import SimpleNamespace
 from typing import Any, cast
@@ -56,6 +56,7 @@ from app.risk.models import (
 from app.risk.repository import (
     RiskAnalysisRepository,
     RiskExecutionInProgress,
+    RiskRateLimited,
 )
 from app.risk.scoring import build_risk_response
 from app.settings import Settings
@@ -143,7 +144,7 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     command.upgrade(config, "head")
     runtime_privilege_granter()
     _assert_ai_schema_and_revision(
-        isolated_ai_test_database, public_tables_before, "20270102_0009"
+        isolated_ai_test_database, public_tables_before, "20270102_0010"
     )
     _assert_runtime_role_is_restricted(
         isolated_ai_test_roles, include_policy_tables=True
@@ -154,7 +155,7 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     # A second upgrade at head must be a safe no-op before downgrade coverage.
     command.upgrade(config, "head")
     _assert_ai_schema_and_revision(
-        isolated_ai_test_database, public_tables_before, "20270102_0009"
+        isolated_ai_test_database, public_tables_before, "20270102_0010"
     )
 
     # Exercise the prior-revision-to-head upgrade on the same disposable database.
@@ -169,7 +170,7 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     command.upgrade(config, "head")
     runtime_privilege_granter()
     _assert_ai_schema_and_revision(
-        isolated_ai_test_database, public_tables_before, "20270102_0009"
+        isolated_ai_test_database, public_tables_before, "20270102_0010"
     )
     _assert_runtime_role_is_restricted(
         isolated_ai_test_roles, include_policy_tables=True
@@ -187,10 +188,11 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     ):
         command.downgrade(config, "20261229_0003")
     _assert_ai_schema_and_revision(
-        isolated_ai_test_database, public_tables_before, "20270102_0009"
+        isolated_ai_test_database, public_tables_before, "20270102_0010"
     )
     _exercise_risk_schema(isolated_ai_test_roles)
     _exercise_risk_repository(isolated_ai_test_roles)
+    _exercise_risk_rate_limits(isolated_ai_test_roles)
 
 
 def _exercise_admin_policy_lifecycle(roles: Any) -> None:
@@ -1933,10 +1935,22 @@ def _assert_ai_schema_and_revision(
             "submission_attempt",
             "alembic_version",
         }.issubset(ai_tables)
-    if expected_revision == "20270102_0009":
-        assert {"risk_analysis_run", "risk_finding", "risk_evidence"}.issubset(
-            ai_tables
-        )
+        if expected_revision == "20270102_0010":
+            assert {"risk_analysis_run", "risk_finding", "risk_evidence"}.issubset(
+                ai_tables
+            )
+            indexes = {
+                row[0]
+                for row in connection.execute(
+                    "SELECT indexname FROM pg_catalog.pg_indexes "
+                    "WHERE schemaname = 'ai'"
+                ).fetchall()
+            }
+            assert {
+                "risk_analysis_global_hour_idx",
+                "risk_analysis_user_hour_idx",
+                "risk_analysis_concurrency_idx",
+            }.issubset(indexes)
 
 
 def _exercise_risk_schema(roles: Any) -> None:
@@ -2092,7 +2106,7 @@ def _exercise_risk_schema(roles: Any) -> None:
         assert_ai_test_database(connection)
         assert connection.execute(
             "SELECT version_num FROM ai.alembic_version"
-        ).fetchone() == ("20270102_0009",)
+        ).fetchone() == ("20270102_0010",)
 
 
 def _exercise_risk_repository(roles: Any) -> None:
@@ -2234,6 +2248,187 @@ def _exercise_risk_repository(roles: Any) -> None:
             ).replay
             == persisted
         )
+
+
+def _exercise_risk_rate_limits(roles: Any) -> None:
+    """Verify hourly, global and active-run admission limits in PostgreSQL."""
+
+    now = datetime.now(UTC)
+    policy = RetrievalResult(RetrievalStatus.INSUFFICIENT_EVIDENCE, ())
+
+    def context(request_id: UUID, amount: str = "100.00") -> ResolvedRiskContext:
+        return ResolvedRiskContext(
+            request=RiskRequestContext(
+                requestId=request_id,
+                requesterId=uuid4(),
+                requestVersion=1,
+                status="PENDING",
+                type="EXPENSE",
+                category="Travel",
+                reason="Synthetic rate limit fixture",
+                amount=amount,
+                submittedAt=now,
+                validUntil=now + timedelta(seconds=20),
+            ),
+            history=HistoricalAggregate(
+                lookbackDays=365,
+                sampleCount=0,
+                comparableAmountCount=0,
+                sameAmountCount=0,
+                exactReasonMatchCount=0,
+                sampleTruncated=False,
+                medianAmount=None,
+                maximumAmount=None,
+                windowStart=now - timedelta(days=365),
+                windowEnd=now,
+            ),
+        )
+
+    with psycopg.connect(roles.runtime_url) as connection:
+        assert_ai_test_database(connection)
+        repository = RiskAnalysisRepository(connection)
+
+        user = uuid4()
+        first = context(uuid4())
+        first_claim = repository.begin_or_replay(
+            first,
+            policy,
+            requested_by=user,
+            user_hourly_limit=1,
+            global_hourly_limit=1000,
+            max_concurrent_per_user=10,
+        )
+        first_response = build_risk_response(
+            execution_id=first_claim.execution_id,
+            request_id=first.request.request_id,
+            request_version=first.request.request_version,
+            findings=(),
+            evidence_status="insufficient",
+        )
+        repository.complete(first_response, now=now)
+        assert repository.check_rate_limit(
+            user,
+            request_id=first.request.request_id,
+            request_version=first.request.request_version,
+            user_hourly_limit=1,
+            global_hourly_limit=1000,
+            max_concurrent_per_user=10,
+        )
+        assert (
+            repository.begin_or_replay(
+                first,
+                policy,
+                requested_by=user,
+                user_hourly_limit=1,
+                global_hourly_limit=1000,
+                max_concurrent_per_user=10,
+            ).replay
+            == first_response
+        )
+        changed = context(first.request.request_id, "101.00")
+        with pytest.raises(RiskRateLimited, match="user risk analysis limit"):
+            repository.begin_or_replay(
+                changed,
+                policy,
+                requested_by=user,
+                user_hourly_limit=1,
+                global_hourly_limit=1000,
+                max_concurrent_per_user=10,
+            )
+
+        global_count_row = connection.execute(
+            "SELECT count(*) FROM ai.risk_analysis_run "
+            "WHERE created_at >= clock_timestamp() - interval '1 hour'"
+        ).fetchone()
+        assert global_count_row is not None
+        global_count = global_count_row[0]
+        # The count query starts an implicit transaction because this fixture
+        # connection is not in autocommit mode. Commit it before subsequent
+        # repository calls and, especially, before independent workers start.
+        connection.commit()
+        global_limit = int(global_count) + 1
+        repository.begin_or_replay(
+            context(uuid4()),
+            policy,
+            requested_by=uuid4(),
+            user_hourly_limit=10,
+            global_hourly_limit=global_limit,
+            max_concurrent_per_user=10,
+        )
+        with pytest.raises(RiskRateLimited, match="global risk analysis limit"):
+            repository.begin_or_replay(
+                context(uuid4()),
+                policy,
+                requested_by=uuid4(),
+                user_hourly_limit=10,
+                global_hourly_limit=global_limit,
+                max_concurrent_per_user=10,
+            )
+
+        concurrent_user = uuid4()
+        active = context(uuid4())
+        repository.begin_or_replay(
+            active,
+            policy,
+            requested_by=concurrent_user,
+            user_hourly_limit=10,
+            global_hourly_limit=1000,
+            max_concurrent_per_user=2,
+        )
+        with pytest.raises(RiskRateLimited, match="concurrent risk analysis limit"):
+            repository.check_rate_limit(
+                concurrent_user,
+                request_id=uuid4(),
+                request_version=1,
+                user_hourly_limit=10,
+                global_hourly_limit=1000,
+                max_concurrent_per_user=1,
+            )
+
+        raced_user = uuid4()
+        gate = Barrier(2)
+        connection.commit()
+
+        def claim_concurrently(request_id: UUID) -> str:
+            with psycopg.connect(
+                roles.runtime_url, connect_timeout=5
+            ) as concurrent_connection:
+                assert_ai_test_database(concurrent_connection)
+                concurrent_connection.execute("SET lock_timeout = '5s'")
+                concurrent_connection.execute("SET statement_timeout = '15s'")
+                concurrent_connection.commit()
+                concurrent_repository = RiskAnalysisRepository(concurrent_connection)
+                try:
+                    gate.wait(timeout=10)
+                except BrokenBarrierError as error:
+                    raise AssertionError(
+                        "both admission workers did not reach the race barrier"
+                    ) from error
+                try:
+                    concurrent_repository.begin_or_replay(
+                        context(request_id),
+                        policy,
+                        requested_by=raced_user,
+                        user_hourly_limit=1,
+                        global_hourly_limit=1000,
+                        max_concurrent_per_user=2,
+                    )
+                except RiskRateLimited:
+                    return "limited"
+                return "admitted"
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [
+                executor.submit(claim_concurrently, request_id)
+                for request_id in (uuid4(), uuid4())
+            ]
+            try:
+                outcomes = [future.result(timeout=20) for future in futures]
+            except TimeoutError as error:
+                raise AssertionError(
+                    "atomic rate-limit admission exceeded its 20-second test bound"
+                ) from error
+        assert sorted(outcomes) == ["admitted", "limited"]
 
 
 def _assert_runtime_role_is_restricted(

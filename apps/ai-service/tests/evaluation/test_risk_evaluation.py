@@ -13,7 +13,11 @@ import pytest
 from app.policies.retrieval import EvidenceCitation, RetrievalResult, RetrievalStatus
 from app.risk.financial import evaluate_financial_indicators
 from app.risk.history import evaluate_historical_patterns
-from app.risk.models import HistoricalAggregate, RiskRequestContext
+from app.risk.models import (
+    HistoricalAggregate,
+    RiskAnalysisResponse,
+    RiskRequestContext,
+)
 from app.risk.policy import evaluate_policy_deviations
 from app.risk.scoring import build_risk_response
 
@@ -40,7 +44,7 @@ def _citation(index: int) -> EvidenceCitation:
     )
 
 
-def _evaluate(case: dict[str, Any]):
+def _evaluate(case: dict[str, Any]) -> RiskAnalysisResponse:
     now = datetime.now(UTC)
     observed_at = datetime(2027, 1, 2, 12, 0, tzinfo=UTC)
     request_id = uuid5(NAMESPACE_URL, case["id"])

@@ -3,7 +3,7 @@
 ## Scope
 
 This report records the synthetic deterministic rule and security verification
-performed for Phase 4 Tasks 7–9. It is not a production accuracy assessment,
+performed for Phase 4 Tasks 7–10. It is not a production accuracy assessment,
 fraud-detection claim, policy approval, or evidence that these rules are
 appropriate for real requests. No production policy documents or user data were
 used. No live model or external provider was enabled.
@@ -53,7 +53,7 @@ historical scope and production release thresholds remain owner-approval gates.
 
 ## Verification run
 
-- AI unit, evaluation, and PostgreSQL integration suites: **165 passed**, with
+- AI unit, evaluation, and PostgreSQL integration suites: **170 passed**, with
   9 Alembic configuration deprecation warnings, in the non-root Linux runner.
 - API internal session/risk-context integration suite: **17 passed** against a
   fresh disposable PostgreSQL 17 database named `aegiscore_test`.
@@ -62,9 +62,10 @@ historical scope and production release thresholds remain owner-approval gates.
 - Web test suite: **55 passed**.
 - Web TypeScript typecheck: passed.
 - Web Prettier formatting check: passed.
-- Ruff lint and format checks for the changed AI files: passed.
-- Strict mypy for the AI risk implementation and evaluation/API test files:
-  passed.
+- Full AI Ruff lint: passed.
+- Full AI Ruff format check: passed (84 files).
+- Strict mypy across the complete AI source and test tree: passed (70 files).
+- Docker Compose default and opt-in topology checks: passed.
 - `git diff --check`: passed.
 
 The AI integration database was `aegiscore_ai_test` on the locally pinned
@@ -76,6 +77,34 @@ binding. The test resources were removed after label verification. Existing
 Compose containers, volumes, development databases, and PostgreSQL 18 were not
 used or changed.
 
+## Task 10 admission and release checks
+
+Risk analysis now has configurable per-user hourly, global hourly, and
+per-user concurrent-run limits. The FastAPI route checks admission before
+policy retrieval, and the repository repeats the check atomically before a new
+execution claim. Existing in-progress requests return the safe conflict
+response; completed request/version executions proceed to exact input-hash
+replay validation without being blocked by the hourly ceiling. The feature
+remains disabled by default. Compose exposes local synthetic defaults, and CI
+labels existing unit, evaluation, migration, and security coverage without
+duplicating unrelated jobs.
+
+Task 10 verification in the isolated PostgreSQL 17 environment:
+
+- Fresh Alembic upgrade and repeat upgrade: passed; database remained at
+  revision `20270102_0010`.
+- All rate-limit migration indexes: present after fresh and repeat upgrades.
+- Per-user hourly, global hourly, and concurrent-run admission limits: passed.
+- Simultaneous per-user admission and atomic admission checks: passed.
+- Idempotent replay at the configured hourly limit: passed.
+- Sanitized HTTP 429 response: passed.
+- Complete AI unit, evaluation, and integration suite: included in the
+  **170 passed** result above.
+- PostgreSQL test resources had unique ownership labels, one tmpfs mount at
+  `/var/lib/postgresql/data`, no persistent mount, and no published host port;
+  only resources owned by the test run were removed afterward.
+- `git diff --check`: passed.
+
 ## Limits and release gates
 
 - The evaluation corpus contains four deliberately synthetic cases and does
@@ -86,14 +115,13 @@ used or changed.
   currently available only to admins or the current assigned approver for a
   pending request. Express repeats authorization and remains the business
   authority.
-- Enforceable per-user and global risk-analysis rate limits are not yet wired
-  into the FastAPI route. Task 10 must add and test those limits before anyone
-  enables `AI_RISK_ANALYSIS_ENABLED`; the default-off flag remains mandatory.
+- Task 10 rate-limit code and migration passed disposable PostgreSQL 17
+  integration verification. The flag must remain disabled until
+  owner-approved production controls are established.
 - Production historical-data scope, privacy/legal basis, retention and
   deletion, policy audience and rule ownership, currency semantics, risk
   thresholds, and release evaluation gates require the approvals recorded in
   the Phase 4 architecture.
-- Compose and CI release integration remains Task 10 and has not been verified
-  by this report.
+- Production deployment and owner-approved production controls remain pending.
 
 Phase 4 is **not ready for production risk scoring or production policy data**.

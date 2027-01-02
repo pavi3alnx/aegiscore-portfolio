@@ -39,6 +39,10 @@ class RiskExecutionConflict(RiskRepositoryError):
     """The execution identity or state cannot be safely reused."""
 
 
+class RiskRateLimited(RiskRepositoryError):
+    """A durable per-user, global, or concurrency limit has been reached."""
+
+
 @dataclass(frozen=True)
 class RiskExecutionClaim:
     execution_id: UUID
@@ -95,17 +99,162 @@ class RiskAnalysisRepository:
     def __init__(self, connection: Connection[Any]) -> None:
         self._connection = connection
 
+    @staticmethod
+    def _lock_rate_limit_scope(cursor: Any, requested_by: UUID) -> None:
+        # All workers acquire locks in the same order. Locks cover only the
+        # short admission transaction, not policy retrieval or rule evaluation.
+        cursor.execute(
+            "SELECT pg_catalog.pg_advisory_xact_lock("
+            "pg_catalog.hashtextextended('aegiscore-risk-global', 0))"
+        )
+        cursor.execute(
+            "SELECT pg_catalog.pg_advisory_xact_lock("
+            "pg_catalog.hashtextextended('aegiscore-risk-user:' || %s::text, 0))",
+            (requested_by,),
+        )
+
+    @staticmethod
+    def _enforce_rate_limits(
+        cursor: Any,
+        requested_by: UUID,
+        *,
+        user_hourly_limit: int,
+        global_hourly_limit: int,
+        max_concurrent_per_user: int,
+    ) -> None:
+        if (
+            user_hourly_limit < 1
+            or global_hourly_limit < 1
+            or max_concurrent_per_user < 1
+        ):
+            raise ValueError("risk analysis rate limits must be positive")
+        cursor.execute(
+            """
+            SELECT
+                (SELECT count(*)::integer
+                 FROM ai.risk_analysis_run
+                 WHERE created_at >= clock_timestamp() - interval '1 hour'),
+                (SELECT count(*)::integer
+                 FROM ai.risk_analysis_run
+                 WHERE requested_by = %s
+                   AND created_at >= clock_timestamp() - interval '1 hour'),
+                (SELECT count(*)::integer
+                 FROM ai.risk_analysis_run
+                 WHERE requested_by = %s AND status = 'RUNNING')
+            """,
+            (requested_by, requested_by),
+        )
+        counts = cursor.fetchone()
+        if counts is None:
+            raise RiskExecutionConflict("risk rate-limit counters are unavailable")
+        total, user_total, user_running = (int(value) for value in counts)
+        if total >= global_hourly_limit:
+            raise RiskRateLimited("global risk analysis limit reached")
+        if user_total >= user_hourly_limit:
+            raise RiskRateLimited("user risk analysis limit reached")
+        if user_running >= max_concurrent_per_user:
+            raise RiskRateLimited("concurrent risk analysis limit reached")
+
+    def check_rate_limit(
+        self,
+        requested_by: UUID,
+        *,
+        request_id: UUID | None = None,
+        request_version: int | None = None,
+        user_hourly_limit: int = 10,
+        global_hourly_limit: int = 1000,
+        max_concurrent_per_user: int = 2,
+    ) -> bool:
+        """Apply admission before retrieval while preserving safe replays.
+
+        Returns ``True`` when this request/version already has a durable live
+        or completed execution. ``begin_or_replay`` still verifies its full
+        input hash and atomically enforces limits before creating new work.
+        """
+
+        with self._connection.transaction():
+            with self._connection.cursor() as cursor:
+                self._lock_rate_limit_scope(cursor, requested_by)
+                if request_id is not None and request_version is not None:
+                    cursor.execute(
+                        """
+                        SELECT status
+                        FROM ai.risk_analysis_run
+                        WHERE request_id = %s AND request_version = %s
+                            AND ruleset_version = %s
+                            AND status IN ('RUNNING', 'SUCCEEDED')
+                        ORDER BY created_at DESC
+                        LIMIT 1
+                        """,
+                        (request_id, request_version, RISK_EXECUTION_VERSION),
+                    )
+                    existing = cursor.fetchone()
+                    if existing is not None:
+                        if existing[0] == "RUNNING":
+                            raise RiskExecutionInProgress(
+                                "risk execution is in progress"
+                            )
+                        return True
+                self._enforce_rate_limits(
+                    cursor,
+                    requested_by,
+                    user_hourly_limit=user_hourly_limit,
+                    global_hourly_limit=global_hourly_limit,
+                    max_concurrent_per_user=max_concurrent_per_user,
+                )
+                return False
+
     def begin_or_replay(
         self,
         context: ResolvedRiskContext,
         policy: RetrievalResult,
         *,
         requested_by: UUID,
+        user_hourly_limit: int = 10,
+        global_hourly_limit: int = 1000,
+        max_concurrent_per_user: int = 2,
     ) -> RiskExecutionClaim:
         input_hash = risk_input_sha256(context, policy)
         execution_id = uuid4()
         with self._connection.transaction():
             with self._connection.cursor() as cursor:
+                self._lock_rate_limit_scope(cursor, requested_by)
+                cursor.execute(
+                    """
+                    SELECT id, status
+                    FROM ai.risk_analysis_run
+                    WHERE request_id = %s AND request_version = %s
+                        AND ruleset_version = %s AND input_sha256 = %s
+                        AND status IN ('RUNNING', 'SUCCEEDED')
+                    FOR UPDATE
+                    """,
+                    (
+                        context.request.request_id,
+                        context.request.request_version,
+                        RISK_EXECUTION_VERSION,
+                        input_hash,
+                    ),
+                )
+                existing = cursor.fetchone()
+                if existing is not None:
+                    existing_id = cast(UUID, existing[0])
+                    if existing[1] == "RUNNING":
+                        raise RiskExecutionInProgress("risk execution is in progress")
+                    if existing[1] != "SUCCEEDED":
+                        raise RiskExecutionConflict("risk execution state is invalid")
+                    return RiskExecutionClaim(
+                        existing_id,
+                        input_hash,
+                        self._load_response(cursor, existing_id),
+                    )
+
+                self._enforce_rate_limits(
+                    cursor,
+                    requested_by,
+                    user_hourly_limit=user_hourly_limit,
+                    global_hourly_limit=global_hourly_limit,
+                    max_concurrent_per_user=max_concurrent_per_user,
+                )
                 cursor.execute(
                     """
                     INSERT INTO ai.risk_analysis_run (

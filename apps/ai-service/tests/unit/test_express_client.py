@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TypedDict
 from uuid import UUID
 
 import httpx
@@ -54,6 +55,37 @@ class _TestCertificates:
     expired_key: Path
     future_cert: Path
     future_key: Path
+
+
+class _RiskRequestPayload(TypedDict):
+    requestId: str
+    requesterId: str
+    requestVersion: int
+    status: str
+    type: str
+    category: str
+    reason: str
+    amount: str
+    submittedAt: str
+    validUntil: str
+
+
+class _RiskHistoryPayload(TypedDict):
+    lookbackDays: int
+    sampleCount: int
+    comparableAmountCount: int
+    sameAmountCount: int
+    exactReasonMatchCount: int
+    sampleTruncated: bool
+    medianAmount: str
+    maximumAmount: str
+    windowStart: str
+    windowEnd: str
+
+
+class _RiskContextPayload(TypedDict):
+    request: _RiskRequestPayload
+    history: _RiskHistoryPayload
 
 
 def _openssl(directory: Path, *arguments: str) -> None:
@@ -283,7 +315,7 @@ def _policy_context_payload() -> dict[str, object]:
     }
 
 
-def _risk_context_payload() -> dict[str, object]:
+def _risk_context_payload() -> _RiskContextPayload:
     now = datetime.now(UTC)
     return {
         "request": {

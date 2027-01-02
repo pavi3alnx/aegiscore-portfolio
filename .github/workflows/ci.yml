@@ -147,11 +147,13 @@ jobs:
         working-directory: apps/ai-service
       - run: uv run ruff format --check ../../scripts/verify-compose-topology.py
         working-directory: apps/ai-service
-      - run: uv run pytest tests/unit
+      - name: Run AI unit and risk security tests
+        run: uv run pytest tests/unit
         working-directory: apps/ai-service
-      - run: uv run pytest tests/evaluation
+      - name: Run synthetic AI and risk evaluation
+        run: uv run pytest tests/evaluation
         working-directory: apps/ai-service
-      - name: Verify guarded baseline, pgvector bootstrap, migration and re-upgrade
+      - name: Verify guarded migrations, pgvector and risk limits
         run: uv run pytest -m integration tests/integration
         working-directory: apps/ai-service
       - run: uv sync --locked --all-groups

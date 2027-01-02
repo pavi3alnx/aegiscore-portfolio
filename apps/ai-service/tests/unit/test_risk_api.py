@@ -23,7 +23,7 @@ from app.risk.models import (
     RiskLevel,
     RiskRequestContext,
 )
-from app.risk.repository import RiskExecutionClaim
+from app.risk.repository import RiskExecutionClaim, RiskRateLimited
 from app.settings import Settings
 
 
@@ -102,7 +102,13 @@ def test_risk_route_authenticates_rechecks_context_and_returns_advisory(
         def __init__(self, _connection: object) -> None:
             pass
 
-        def begin_or_replay(self, _context: object, _policy: object, **_kwargs: Any):
+        def check_rate_limit(self, *_args: Any, **_kwargs: Any) -> bool:
+            calls["rate_limit"] = 1
+            return False
+
+        def begin_or_replay(
+            self, _context: object, _policy: object, **_kwargs: Any
+        ) -> RiskExecutionClaim:
             calls["claim"] += 1
             return RiskExecutionClaim(execution_id, "a" * 64, None)
 
@@ -144,7 +150,13 @@ def test_risk_route_authenticates_rechecks_context_and_returns_advisory(
     assert body["evidenceStatus"] == "insufficient"
     assert body["findings"] == []
     assert response.headers["cache-control"] == "no-store"
-    assert calls == {"session": 1, "context": 2, "claim": 1, "complete": 1}
+    assert calls == {
+        "session": 1,
+        "context": 2,
+        "rate_limit": 1,
+        "claim": 1,
+        "complete": 1,
+    }
 
 
 def test_risk_route_rejects_browser_supplied_request_facts() -> None:
@@ -254,6 +266,9 @@ def test_risk_route_discards_result_when_context_changes(
         def __init__(self, _connection: object) -> None:
             pass
 
+        def check_rate_limit(self, *_args: Any, **_kwargs: Any) -> bool:
+            return False
+
         def begin_or_replay(self, *_args: Any, **_kwargs: Any) -> RiskExecutionClaim:
             return RiskExecutionClaim(execution_id, "a" * 64, None)
 
@@ -289,3 +304,51 @@ def test_risk_route_discards_result_when_context_changes(
     assert response.status_code == 409
     assert response.json()["error"]["code"] == "REQUEST_CONTEXT_CHANGED"
     assert failures == ["request_context_changed"]
+
+
+def test_risk_route_returns_safe_rate_limit_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request_id = uuid4()
+    context = _context(request_id)
+
+    class Resolver:
+        async def resolve_session(self, **_kwargs: str) -> SimpleNamespace:
+            return SimpleNamespace(user_id=uuid4())
+
+        async def resolve_risk_context(self, **_kwargs: Any) -> ResolvedRiskContext:
+            return context
+
+    class Repository:
+        def __init__(self, _connection: object) -> None:
+            pass
+
+        def check_rate_limit(self, *_args: Any, **_kwargs: Any) -> None:
+            raise RiskRateLimited("synthetic internal details")
+
+    monkeypatch.setattr("app.risk.api.RiskAnalysisRepository", Repository)
+    app = create_app(
+        Settings(provider="stub", risk_analysis_enabled=True),
+        resolver=Resolver(),
+        connection_factory=_connection_factory,
+    )
+
+    async def perform() -> httpx.Response:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            return await client.post(
+                f"/ai/v1/requests/{request_id}/risk-analysis",
+                headers={
+                    "Cookie": "__Host-aegiscore=synthetic-session-token",
+                    "Origin": "https://portfolio.example",
+                    "X-CSRF-Token": "c" * 43,
+                },
+            )
+
+    response = asyncio.run(perform())
+    assert response.status_code == 429
+    assert response.json()["error"] == {
+        "code": "RISK_ANALYSIS_RATE_LIMITED",
+        "message": "Risk analysis request limits have been reached",
+    }

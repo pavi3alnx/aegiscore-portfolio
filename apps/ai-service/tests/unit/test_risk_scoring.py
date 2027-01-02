@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -9,7 +9,7 @@ from app.risk.models import RiskEvidence, RiskEvidenceKind, RiskFinding, RiskLev
 from app.risk.scoring import RISK_EXECUTION_VERSION, build_risk_response
 
 
-def _finding(level: RiskLevel, execution_id, suffix: int = 0) -> RiskFinding:
+def _finding(level: RiskLevel, execution_id: UUID, suffix: int = 0) -> RiskFinding:
     now = datetime.now(UTC)
     return RiskFinding(
         code=f"test.{level.value.lower()}.finding.{suffix}",

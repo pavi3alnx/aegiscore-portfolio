@@ -33,6 +33,7 @@ from app.risk.policy import evaluate_policy_deviations
 from app.risk.repository import (
     RiskAnalysisRepository,
     RiskExecutionInProgress,
+    RiskRateLimited,
 )
 from app.risk.scoring import build_risk_response
 from app.settings import Settings
@@ -133,6 +134,31 @@ def build_risk_router(
                 409, "REQUEST_CONTEXT_EXPIRED", "Request context is no longer valid"
             )
 
+        repository = RiskAnalysisRepository(connection)
+        try:
+            repository.check_rate_limit(
+                session.user_id,
+                request_id=request_id,
+                request_version=context.request.request_version,
+                user_hourly_limit=settings.risk_analysis_user_hourly_limit,
+                global_hourly_limit=settings.risk_analysis_global_hourly_limit,
+                max_concurrent_per_user=settings.risk_analysis_max_concurrent_per_user,
+            )
+        except RiskExecutionInProgress:
+            raise RiskApiFailure(
+                409, "ANALYSIS_IN_PROGRESS", "Risk analysis is already in progress"
+            ) from None
+        except RiskRateLimited:
+            raise RiskApiFailure(
+                429,
+                "RISK_ANALYSIS_RATE_LIMITED",
+                "Risk analysis request limits have been reached",
+            ) from None
+        except Exception:
+            raise RiskApiFailure(
+                503, "RISK_ANALYSIS_UNAVAILABLE", "Risk analysis is unavailable"
+            ) from None
+
         try:
             policy = PolicyRetrievalRepository(connection).retrieve(
                 context.request.reason,
@@ -147,14 +173,24 @@ def build_risk_router(
                 503, "POLICY_EVIDENCE_UNAVAILABLE", "Policy evidence is unavailable"
             ) from None
 
-        repository = RiskAnalysisRepository(connection)
         try:
             claim = repository.begin_or_replay(
-                context, policy, requested_by=session.user_id
+                context,
+                policy,
+                requested_by=session.user_id,
+                user_hourly_limit=settings.risk_analysis_user_hourly_limit,
+                global_hourly_limit=settings.risk_analysis_global_hourly_limit,
+                max_concurrent_per_user=settings.risk_analysis_max_concurrent_per_user,
             )
         except RiskExecutionInProgress:
             raise RiskApiFailure(
                 409, "ANALYSIS_IN_PROGRESS", "Risk analysis is already in progress"
+            ) from None
+        except RiskRateLimited:
+            raise RiskApiFailure(
+                429,
+                "RISK_ANALYSIS_RATE_LIMITED",
+                "Risk analysis request limits have been reached",
             ) from None
         except Exception:
             raise RiskApiFailure(
