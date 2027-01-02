@@ -11,6 +11,7 @@ import json
 import re
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
+from pathlib import Path
 from random import uniform
 from secrets import token_urlsafe
 from typing import Any, Literal, cast
@@ -67,6 +68,17 @@ from app.db.conversation_repository import (
 )
 from app.db.identity import database_url_from_environment
 from app.errors import ProviderFailure, ProviderFailureCode
+from app.policies.admin_api import (
+    PolicyAdminFailure,
+    build_policy_router,
+    policy_failure_handler,
+)
+from app.policies.explanations import (
+    ExplanationFailure,
+    build_explanation_router,
+)
+from app.policies.ingestion import PolicyIngestionService
+from app.policies.spool import ParserSpool
 from app.settings import Settings, load_settings
 
 _CSRF_PATTERN = re.compile(r"^[A-Za-z0-9_-]{32,256}$")
@@ -147,6 +159,7 @@ def create_app(
     connection_factory: Callable[[], Connection[Any]] | None = None,
     submission_client: Any | None = None,
     extractor: StubExtractor | None = None,
+    policy_processor: Any | None = None,
 ) -> FastAPI:
     """Create an app; runtime clients are lazy and replaceable in isolated tests."""
 
@@ -170,6 +183,7 @@ def create_app(
     app.state.connection_factory = connection_factory
     app.state.submission_client = submission_client
     app.state.extractor = extractor or StubExtractor()
+    app.state.policy_processor = policy_processor
 
     @app.middleware("http")
     async def no_store(request: Request, call_next: Callable[..., Any]) -> Response:
@@ -229,6 +243,36 @@ def create_app(
         finally:
             connection.close()
 
+    def get_connection(request: Request) -> Iterator[Connection[Any]]:
+        factory = request.app.state.connection_factory
+        if factory is None:
+            factory = _connection_factory_from_environment()
+        connection = factory()
+        connection.autocommit = True
+        try:
+            yield connection
+        finally:
+            connection.close()
+
+    def get_policy_processor() -> PolicyIngestionService:
+        processor = app.state.policy_processor
+        if processor is not None:
+            return cast(PolicyIngestionService, processor)
+        factory = app.state.connection_factory
+        if factory is None:
+            factory = _connection_factory_from_environment()
+        processor = PolicyIngestionService(
+            factory,
+            ParserSpool(
+                Path("/var/spool/aegiscore/parser-input"),
+                Path("/var/spool/aegiscore/parser-output"),
+            ),
+            parse_lease_seconds=settings.policy_parser_lease_seconds,
+            wait_seconds=settings.policy_parser_wait_seconds,
+        )
+        app.state.policy_processor = processor
+        return processor
+
     def get_resolver(request: Request) -> Any:
         client = request.app.state.resolver
         if client is not None:
@@ -271,6 +315,38 @@ def create_app(
                 "SESSION_RESOLVER_UNAVAILABLE",
                 "Session verification is unavailable",
             ) from None
+
+    @app.exception_handler(PolicyAdminFailure)
+    async def policy_admin_failure_handler(
+        request: Request, error: PolicyAdminFailure
+    ) -> JSONResponse:
+        return await policy_failure_handler(request, error)
+
+    @app.exception_handler(ExplanationFailure)
+    async def explanation_failure_handler(
+        _request: Request, error: ExplanationFailure
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=error.status,
+            content={"error": {"code": error.code, "message": error.message}},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    app.include_router(
+        build_policy_router(
+            settings=settings,
+            resolve_session=resolve_session,
+            get_connection=get_connection,
+            get_processor=get_policy_processor,
+        )
+    )
+    app.include_router(
+        build_explanation_router(
+            settings=settings,
+            get_resolver=get_resolver,
+            get_connection=get_connection,
+        )
+    )
 
     def translate_repository_error(error: Exception) -> ApiFailure:
         if isinstance(error, NotOwned):
@@ -658,7 +734,7 @@ def create_app(
                     session.user_id,
                     draft.id,
                     submission,
-                    key_factory=lambda: token_urlsafe(32),
+                    key_factory=lambda: f"aegis-{token_urlsafe(32)}",
                 )
             else:
                 attempt = existing

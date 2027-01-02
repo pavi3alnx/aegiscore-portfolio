@@ -1,0 +1,30 @@
+{
+  "dataset_version": "phase3-policy-retrieval-v1",
+  "split": "development",
+  "owner": "AegisCore project owner",
+  "synthetic_only": true,
+  "documents": [
+    {
+      "key": "dev-access-v1",
+      "document_key": "dev-access",
+      "version": 1,
+      "filename": "synthetic-access-policy-v1.txt",
+      "category": "Access",
+      "audience": "synthetic-policy-evaluation-v1",
+      "effective_from": "2025-01-01T00:00:00Z",
+      "effective_until": null,
+      "text": "Synthetic analytics access requires a named service owner and a quarterly review."
+    }
+  ],
+  "cases": [
+    {
+      "id": "dev-access-owner-001",
+      "query": "analytics service owner quarterly review",
+      "category": "Access",
+      "audiences": ["synthetic-policy-evaluation-v1"],
+      "as_of": "2025-06-01T00:00:00Z",
+      "expected_status": "supported",
+      "expected_document_keys": ["dev-access-v1"]
+    }
+  ]
+}

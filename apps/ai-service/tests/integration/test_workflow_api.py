@@ -354,7 +354,9 @@ async def test_parallel_confirmations_reuse_one_attempt_and_exact_payload(
 @pytest.mark.asyncio
 async def test_rejected_version_requires_new_replay_id_and_new_version_for_key(
     isolated_ai_test_roles: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("app.main.token_urlsafe", lambda _: "_" + uuid4().hex)
     submitter = FakeSubmitter(
         SubmissionResponse("rejected", 403, {"error": {"code": "FORBIDDEN"}}),
         SubmissionResponse(
@@ -401,6 +403,10 @@ async def test_rejected_version_requires_new_replay_id_and_new_version_for_key(
         assert (
             submitter.calls[0]["idempotency_key"]
             != submitter.calls[1]["idempotency_key"]
+        )
+        assert all(
+            str(call["idempotency_key"]).startswith("aegis-")
+            for call in submitter.calls
         )
 
 

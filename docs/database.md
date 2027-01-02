@@ -120,13 +120,72 @@ The AI service uses two independent PostgreSQL login roles. `aegiscore_ai_runtim
 
 Provision these identities additively in the selected Compose database. Do not drop, reset, or recreate the database or its volume. Use a trusted PostgreSQL administrator session and independently generated high-entropy passwords; enter them interactively or through an approved local secret manager rather than a command-line argument. The runtime role must have `CONNECT` on the configured database, `USAGE` on `ai`, `SELECT` and `INSERT` on `ai.conversation`, `ai.message`, `ai.draft_version`, `ai.ai_run`, `ai.client_request_replay`, and `ai.submission_attempt`, plus only the column-level `UPDATE` grants used by `ConversationRepository`. It must not have `DELETE`, schema `CREATE`, access to `ai.alembic_version`, or privileges on Prisma business tables. Set its role search path to `pg_catalog, ai`; do not make it a member of any broader role. PostgreSQL's built-in metadata visibility is not a business-table grant.
 
-The migration role is separate and is used only by Alembic. It must not be available to FastAPI. A database administrator must provision the `ai` schema and make the migration role its owner before running `ai-migrate`. Alembic checks the target database first, then verifies that the schema exists; it does not create schemas. The migration role receives `CONNECT` on the database and `USAGE, CREATE` on `ai`, with no database-wide `CREATE`, no `public` `CREATE`, and no Prisma business-table privileges. This allows Alembic to create and alter objects only inside the schema it owns. The integration fixture follows the same bootstrap sequence after its first-operation identity guard.
+The migration role is separate and is used only by Alembic. It must not be available to FastAPI. A database administrator must provision the `ai` schema and make the migration role its owner before running either migration service. Alembic checks the target database first, then verifies that the schema exists; it does not create schemas. The migration role receives `CONNECT` on the database and `USAGE, CREATE` on `ai`, with no database-wide `CREATE`, no `public` `CREATE`, and no Prisma business-table privileges. This allows Alembic to create and alter objects only inside the schema it owns. The integration fixture follows the same bootstrap sequence after its first-operation identity guard.
 
 For local Compose, store the two full PostgreSQL DSNs in these ignored files, with a newline-terminated value and no surrounding quotes:
 
-| Identity | Secret file | Consumer |
-| --- | --- | --- |
-| Runtime | `apps/ai-service/.compose-data/ai-runtime-database-url` | FastAPI via `AI_DATABASE_URL_FILE` |
-| Migration | `apps/ai-service/.compose-data/ai-migration-database-url` | `ai-migrate` via `AI_MIGRATION_DATABASE_URL_FILE` |
+| Identity  | Secret file                                               | Consumer                                                                  |
+| --------- | --------------------------------------------------------- | ------------------------------------------------------------------------- |
+| Runtime   | `apps/ai-service/.compose-data/ai-runtime-database-url`   | FastAPI via `AI_DATABASE_URL_FILE`                                        |
+| Migration | `apps/ai-service/.compose-data/ai-migration-database-url` | `ai-migrate` and `ai-policy-migrate` via `AI_MIGRATION_DATABASE_URL_FILE` |
 
-The tracked `apps/ai-service/.env.example` contains placeholders only. Compose sets `AI_MIGRATION_EXPECTED_DATABASE` to the configured database name and waits for the migration job before starting FastAPI. The DSNs are read from mounted files; do not print them, put them in logs, or add the ignored directory to Git. Restart/recreate only the AI services after changing these files. Use distinct role passwords and do not share the Express JWT signing secret.
+The tracked `apps/ai-service/.env.example` contains placeholders only. Compose sets `AI_MIGRATION_EXPECTED_DATABASE` to the configured database name and waits for the Phase 2 baseline job before starting FastAPI. The default `ai-migrate` service stops at revision `20261227_0002`, before any pgvector requirement. The vector-dependent migration is an explicit opt-in service and is not run by normal Compose startup.
+
+For a Phase 3 database rollout, use a DBA-approved disposable target first:
+
+1. Provision the restricted runtime and migration roles, the `ai` schema owned by the migrator, and both ignored DSN files. Do not copy credentials into shell arguments or logs.
+2. Start only the approved PostgreSQL service and run `docker compose run --rm ai-migrate`. This applies only the Phase 2 baseline.
+3. A DBA installs and verifies pgvector 1.0.0 in schema `ai`, then applies and checks the exact runtime function ACL. Alembic and the runtime role must not own or install the extension.
+4. Run `docker compose --profile policy-migrations run --rm ai-policy-migrate`. The migration verifies extension schema/version and upgrades to head.
+5. Only after migration verification may an operator enable policy routes and start the full application stack. Keep policy flags disabled until then.
+
+Do not use the project Compose volume as an integration database. Existing-volume upgrade testing requires a separately approved backup, restore to a disposable copy, and collation/index review; this repository's CI database is fresh and does not substitute for that deployment gate. The DSNs are read from mounted files; do not print them, put them in logs, or add the ignored directory to Git. Restart/recreate only the required AI services after changing these files. Use distinct role passwords and do not share the Express JWT signing secret.
+
+### Phase 3 disposable pgvector baseline
+
+The AI CI and isolated disposable migration tests use the verified Linux AMD64
+manifest `pgvector/pgvector:1.0.0-pg17-bookworm@sha256:35519c3e550002c96a1365dbca74da31f128f3fa26000fd69ed86f53c414b389`.
+The image contains pgvector 1.0.0 extension files; it does not install the
+extension into a database. Tests first apply the Phase 2 Alembic baseline to
+the pre-created `ai` schema, then a separately guarded disposable-test DBA
+bootstrap installs and verifies `vector` in `ai`, revokes the extension's
+default `PUBLIC` function execution, and grants the runtime role only the
+cosine-distance function needed by the Phase 3 query. The Phase 3 vector
+migration then checks extension schema/version before creating vector objects.
+Alembic never installs, updates, or removes extensions.
+
+The existing Compose `db` service remains on its current PostgreSQL 17 Alpine
+image and named volume. Do not switch it to Bookworm until a verified backup
+and restore plus database/collation/index compatibility rehearsal succeeds on
+a disposable copy. Do not use the Compose development database for AI
+integration tests; those tests require the exact `aegiscore_ai_test` identity
+guard as their first SQL operation.
+
+### Task 3 policy schema and grants
+
+The Phase 3 implementation branch adds Alembic revision `20261229_0003` after
+the Phase 2 baseline. It requires the DBA-installed `vector` 1.0.0 extension in
+the pre-provisioned `ai` schema and never installs or changes the extension.
+Alembic must connect as the non-superuser owner of `ai`; it has no database-wide
+`CREATE` and no `public` or Prisma-table privileges. Before applying this
+revision in a deployment, provision the runtime role named by
+`AI_RUNTIME_DATABASE_ROLE` (default `aegiscore_ai_runtime`) so the migration can
+grant it the policy privileges. Alembic does not create that role or its
+credentials.
+
+Revision `20261229_0003` adds only AI-schema objects. The runtime role receives
+`SELECT, INSERT` on policy documents, versions, category assignments/conflicts,
+processing runs, chunks, embeddings, answer evidence, and policy admin events;
+`SELECT` on embedding profiles; and column-level `UPDATE` on version lifecycle
+fields (including `reviewed_by`) and processing-run status/lease/fencing fields.
+It receives no `DELETE`, `TRUNCATE`, schema `CREATE`, migration-version access,
+or public/Prisma access. Policy admin events and source/chunk content are
+protected by grants and database guards. The Phase 3 migration does not grant
+pgvector function execution; the separately guarded DBA bootstrap grants only
+the exact cosine-distance function needed by the runtime.
+
+The disposable PostgreSQL 17 integration test verifies fresh and repeat
+migrations, policy objects and revision, the runtime allow/deny privilege
+matrix, source and worker-fence lifecycle guards, and refusal to downgrade
+populated policy data. No existing Compose service, database, or persistent
+volume is changed by that test.

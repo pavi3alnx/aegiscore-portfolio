@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 _RESOLVER_HOST = "aegiscore-api-internal"
 _RESOLVER_PATH = "/internal/v1/session/resolve"
+_POLICY_CONTEXT_PATH = "/internal/v1/requests/policy-context"
 _COOKIE_NAME = "__Host-aegiscore"
 _SERVICE_ID = "ai-service"
 _JWT_PATTERN = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2}$")
@@ -41,6 +42,10 @@ class SessionRejectedError(ResolverClientError):
 
 class ResolverUnavailableError(ResolverClientError):
     """Raised for timeout, transport, rate-limit, or upstream failures."""
+
+
+class RequestContextNotFoundError(ResolverClientError):
+    """Express does not expose the requested request to this session."""
 
 
 class ResolverProtocolError(ResolverClientError):
@@ -167,6 +172,60 @@ class ResolvedSession(BaseModel):
         return self
 
 
+class PolicyContextCaller(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    requester: StrictBool
+    administrator: StrictBool
+    current_assigned_approver: StrictBool = Field(alias="currentAssignedApprover")
+    historical_assignment: StrictBool = Field(alias="historicalAssignment")
+
+    @model_validator(mode="after")
+    def validate_visibility(self) -> PolicyContextCaller:
+        if not any(
+            (
+                self.requester,
+                self.administrator,
+                self.current_assigned_approver,
+                self.historical_assignment,
+            )
+        ):
+            raise ValueError("request context does not describe an authorized caller")
+        return self
+
+
+class ResolvedPolicyContext(BaseModel):
+    """Minimal, short-lived facts Express authorized for one request."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    request_id: UUID = Field(alias="requestId")
+    version: int = Field(ge=1)
+    status: Literal["PENDING", "APPROVED", "REJECTED"]
+    submitted_at: datetime = Field(alias="submittedAt")
+    request_type: Literal["EXPENSE", "ACCESS"] = Field(alias="type")
+    category: str = Field(min_length=1, max_length=160)
+    reason: str = Field(min_length=1, max_length=2000)
+    caller: PolicyContextCaller
+    valid_until: datetime = Field(alias="validUntil")
+
+    @model_validator(mode="after")
+    def validate_lifetime(self) -> ResolvedPolicyContext:
+        submitted_at = self.submitted_at
+        valid_until = self.valid_until
+        if (
+            submitted_at.tzinfo is None
+            or submitted_at.utcoffset() != timedelta(0)
+            or valid_until.tzinfo is None
+            or valid_until.utcoffset() != timedelta(0)
+        ):
+            raise ValueError("request context timestamps must be UTC")
+        now = datetime.now(UTC)
+        if valid_until <= now or valid_until > now + timedelta(seconds=30):
+            raise ValueError("request context lifetime is invalid")
+        return self
+
+
 def _read_secret_file(path: Path, *, credential: bool) -> str:
     try:
         value = path.read_text(encoding="utf-8").rstrip("\r\n")
@@ -211,7 +270,7 @@ def _session_cookie(cookie_header: str) -> str:
 
 
 class ExpressSessionResolver:
-    """Calls one fixed internal Express operation; never uses HTTP fallback."""
+    """Calls fixed internal Express operations; never uses an HTTP fallback."""
 
     def __init__(
         self,
@@ -223,6 +282,7 @@ class ExpressSessionResolver:
         self._credential = _read_secret_file(config.credential_file, credential=True)
         self.tls_context = build_tls_context(config.ca_file)
         self._url = f"{config.origin.rstrip('/')}{_RESOLVER_PATH}"
+        self._policy_context_url = f"{config.origin.rstrip('/')}{_POLICY_CONTEXT_PATH}"
         self._client = httpx.AsyncClient(
             verify=self.tls_context,
             timeout=httpx.Timeout(config.timeout_seconds),
@@ -300,6 +360,82 @@ class ExpressSessionResolver:
             raise ResolverProtocolError(
                 "Express resolver response is invalid"
             ) from None
+
+    async def resolve_policy_context(
+        self,
+        *,
+        request_id: UUID,
+        cookie_header: str,
+        origin: str,
+        csrf_token: str,
+    ) -> ResolvedPolicyContext:
+        """Resolve one request context using the original browser session."""
+
+        cookie = _session_cookie(cookie_header)
+        if origin != self._config.web_origin:
+            raise SessionRejectedError("Browser origin is not allowed")
+        if not _CSRF_PATTERN.fullmatch(csrf_token):
+            raise SessionRejectedError("Browser session could not be verified")
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Cookie": cookie,
+            "Origin": origin,
+            "X-Aegis-Service-ID": self._config.service_id,
+            "X-Aegis-Service-Key-ID": self._config.key_id,
+            "X-Aegis-Service-Credential": self._credential,
+            "X-CSRF-Token": csrf_token,
+            "X-Correlation-ID": str(uuid4()),
+        }
+        try:
+            async with self._client.stream(
+                "POST",
+                self._policy_context_url,
+                headers=headers,
+                json={"requestId": str(request_id)},
+            ) as response:
+                if response.status_code in (401, 403):
+                    raise SessionRejectedError("Express rejected the browser session")
+                if response.status_code == 404:
+                    raise RequestContextNotFoundError(
+                        "Express did not expose the requested request"
+                    )
+                if response.status_code != 200:
+                    raise ResolverUnavailableError(
+                        "Express request-context resolver is unavailable"
+                    )
+                cache_control = response.headers.get("cache-control", "").lower()
+                if "no-store" not in {
+                    value.strip() for value in cache_control.split(",")
+                }:
+                    raise ResolverProtocolError(
+                        "Express resolver response is not cache safe"
+                    )
+                if (
+                    response.headers.get("content-type", "")
+                    .split(";", 1)[0]
+                    .strip()
+                    .lower()
+                    != "application/json"
+                ):
+                    raise ResolverProtocolError(
+                        "Express resolver response content type is invalid"
+                    )
+                body = bytearray()
+                async for chunk in response.aiter_bytes():
+                    if len(body) + len(chunk) > 4096:
+                        raise ResolverProtocolError(
+                            "Express resolver response is too large"
+                        )
+                    body.extend(chunk)
+        except httpx.HTTPError:
+            raise ResolverUnavailableError(
+                "Express request-context resolver is unavailable"
+            ) from None
+        try:
+            return ResolvedPolicyContext.model_validate_json(bytes(body))
+        except (ValueError, TypeError):
+            raise ResolverProtocolError("Express request context is invalid") from None
 
     async def aclose(self) -> None:
         await self._client.aclose()

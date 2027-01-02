@@ -34,7 +34,7 @@ async def test_health_and_readiness_are_content_free() -> None:
 @pytest.mark.asyncio
 async def test_health_routes_and_authenticated_ai_routes_are_exposed() -> None:
     app = _create_test_app()
-    paths = {route.path for route in app.routes if hasattr(route, "path")}
+    paths = set(app.openapi()["paths"])
 
     assert {
         "/healthz",
@@ -46,6 +46,21 @@ async def test_health_routes_and_authenticated_ai_routes_are_exposed() -> None:
         "/ai/v1/conversations/{conversation_id}/confirm",
         "/ai/v1/conversations/{conversation_id}/cancel",
         "/ai/v1/conversations/{conversation_id}/runs/{run_id}",
+        "/ai/v1/admin/policies",
+        "/ai/v1/admin/policies/{document_id}",
+        "/ai/v1/admin/policy-versions/{version_id}/processing",
+        "/ai/v1/admin/policy-versions/{version_id}/process",
+        "/ai/v1/admin/policy-versions/{version_id}/extracted",
+        "/ai/v1/admin/policy-versions/{version_id}/chunks",
+        "/ai/v1/admin/policy-versions/{version_id}/categories",
+        "/ai/v1/admin/policy-versions/{version_id}/review",
+        "/ai/v1/admin/policy-versions/{version_id}/publish",
+        "/ai/v1/admin/policy-versions/{version_id}/withdraw",
+        "/ai/v1/admin/policies/{document_id}/archive",
+        "/ai/v1/admin/policies/{document_id}/deletion-requests",
+        "/ai/v1/admin/policy-conflicts",
+        "/ai/v1/admin/policy-conflicts/{conflict_id}/resolve",
+        "/ai/v1/requests/{request_id}/policy-explanation",
     } == paths
 
     transport = httpx.ASGITransport(app=app)
@@ -73,6 +88,24 @@ async def test_forged_identity_headers_do_not_authenticate_ai_request() -> None:
 
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "UNAUTHENTICATED"
+
+
+@pytest.mark.asyncio
+async def test_admin_policy_routes_require_express_session_before_storage() -> None:
+    app = _create_test_app()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get(
+            "/ai/v1/admin/policies",
+            headers={
+                "X-Aegis-User-ID": "00000000-0000-4000-8000-000000000001",
+                "X-Aegis-Roles": "ADMIN",
+            },
+        )
+
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "UNAUTHENTICATED"
+    assert response.headers["cache-control"] == "no-store"
 
 
 @pytest.mark.asyncio
