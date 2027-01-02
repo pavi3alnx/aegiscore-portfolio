@@ -14,6 +14,7 @@ import { ApiError } from "../../services/api";
 import { history, decide } from "../../services/requests";
 import { useAuth } from "../auth/AuthProvider";
 import { PolicyExplanationPanel } from "../policy/PolicyExplanationPanel";
+import { RiskAnalysisPanel } from "./RiskAnalysisPanel";
 import type { RequestHistory, Decision } from "../../types/requests";
 import {
   auditDescription,
@@ -75,6 +76,8 @@ export function RequestDetailsPage() {
     current?.approverId === user?.id &&
     !current?.decision &&
     !r.assignments.some((a) => a.decision?.actorId === user?.id);
+  const riskVisible =
+    r?.status === "PENDING" && (!!user?.roles.includes("ADMIN") || eligible);
   async function confirm() {
     if (!command || !r || pending.current) return;
     setDecisionError("");
@@ -262,7 +265,10 @@ export function RequestDetailsPage() {
           )}
         </Card>
       </div>
-      <PolicyExplanationPanel requestId={r.id} />
+      {riskVisible && <RiskAnalysisPanel requestId={r.id} />}
+      <div id="policy-evidence">
+        <PolicyExplanationPanel requestId={r.id} />
+      </div>
       <Card>
         <h2 className="p-5 font-semibold">Approval decisions</h2>
         {data.decisions.length ? (

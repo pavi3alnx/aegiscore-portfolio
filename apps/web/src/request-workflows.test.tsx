@@ -225,6 +225,9 @@ describe("requester workspace", () => {
     expect(
       screen.queryByRole("button", { name: "Approve" }),
     ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("heading", { name: "Risk analysis" }),
+    ).not.toBeInTheDocument();
   });
   it("shows cited policy evidence in a read-only panel", async () => {
     fetchMock.mockResolvedValueOnce(response(history())).mockResolvedValueOnce(
@@ -299,6 +302,96 @@ describe("requester workspace", () => {
       await screen.findByRole("button", { name: "View policy evidence" }),
     );
     expect(await screen.findByRole("status")).toHaveTextContent(label);
+  });
+  it("shows a manual read-only risk analysis for the current approver", async () => {
+    auth.user = { ...auth.user, id: "approver-one", roles: ["APPROVER"] };
+    fetchMock.mockResolvedValueOnce(response(history())).mockResolvedValueOnce(
+      response({
+        executionId: "execution-one",
+        requestId: record.id,
+        requestVersion: record.version,
+        rulesetVersion: "risk-rules-v1+risk-score-v1",
+        riskLevel: "MEDIUM",
+        score: 25,
+        advisory: true,
+        evidenceStatus: "complete",
+        findings: [
+          {
+            code: "financial.amount.relative_outlier",
+            ruleVersion: "risk-rules-v1",
+            level: "MEDIUM",
+            reason:
+              "Synthetic relative amount signal; no misconduct is implied.",
+            executionId: "execution-one",
+            observedAt: "2026-12-22T10:01:00Z",
+            evidence: [
+              {
+                kind: "REQUEST_FIELD",
+                reference: "request.amount",
+                observedAt: record.submittedAt,
+                value: "10001",
+                policyDocumentId: null,
+                policyVersionId: null,
+                policyVersion: null,
+                sourceSha256: null,
+                chunkId: null,
+                chunkSha256: null,
+                section: null,
+                pageStart: null,
+                pageEnd: null,
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    mount(<RequestDetailsPage />, "/requests/request-one");
+    expect(
+      await screen.findByRole("heading", { name: "Risk analysis" }),
+    ).toBeVisible();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await userEvent.click(
+      screen.getByRole("button", { name: "Analyze request risk" }),
+    );
+    expect(
+      await screen.findByText("financial.amount.relative_outlier"),
+    ).toBeVisible();
+    expect(screen.getByText("MEDIUM")).toBeVisible();
+    expect(screen.getByText("25 / 100 points")).toBeVisible();
+    expect(
+      screen.getByText(/does not approve, reject, or accuse anyone/i),
+    ).toBeVisible();
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      "/ai/v1/requests/request-one/risk-analysis",
+    );
+    expect(fetchMock.mock.calls[1][1].method).toBe("POST");
+    expect(fetchMock.mock.calls[1][1].body).toBeUndefined();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeVisible();
+  });
+  it("does not present a risk conclusion when evidence is insufficient", async () => {
+    auth.user = { ...auth.user, id: "approver-one", roles: ["APPROVER"] };
+    fetchMock.mockResolvedValueOnce(response(history())).mockResolvedValueOnce(
+      response({
+        executionId: "execution-two",
+        requestId: record.id,
+        requestVersion: record.version,
+        rulesetVersion: "risk-rules-v1+risk-score-v1",
+        riskLevel: "LOW",
+        score: 0,
+        advisory: true,
+        evidenceStatus: "insufficient",
+        findings: [],
+      }),
+    );
+    mount(<RequestDetailsPage />, "/requests/request-one");
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Analyze request risk" }),
+    );
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "not enough evidence for a risk conclusion",
+    );
+    expect(screen.queryByText("LOW")).not.toBeInTheDocument();
+    expect(screen.queryByText("0 / 100 points")).not.toBeInTheDocument();
   });
 });
 describe("approver workspace", () => {

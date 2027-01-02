@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TypedDict
 from uuid import UUID
 
 import httpx
@@ -54,6 +55,37 @@ class _TestCertificates:
     expired_key: Path
     future_cert: Path
     future_key: Path
+
+
+class _RiskRequestPayload(TypedDict):
+    requestId: str
+    requesterId: str
+    requestVersion: int
+    status: str
+    type: str
+    category: str
+    reason: str
+    amount: str
+    submittedAt: str
+    validUntil: str
+
+
+class _RiskHistoryPayload(TypedDict):
+    lookbackDays: int
+    sampleCount: int
+    comparableAmountCount: int
+    sameAmountCount: int
+    exactReasonMatchCount: int
+    sampleTruncated: bool
+    medianAmount: str
+    maximumAmount: str
+    windowStart: str
+    windowEnd: str
+
+
+class _RiskContextPayload(TypedDict):
+    request: _RiskRequestPayload
+    history: _RiskHistoryPayload
 
 
 def _openssl(directory: Path, *arguments: str) -> None:
@@ -280,6 +312,36 @@ def _policy_context_payload() -> dict[str, object]:
             "historicalAssignment": False,
         },
         "validUntil": (datetime.now(UTC) + timedelta(seconds=20)).isoformat(),
+    }
+
+
+def _risk_context_payload() -> _RiskContextPayload:
+    now = datetime.now(UTC)
+    return {
+        "request": {
+            "requestId": "00000000-0000-4000-8000-000000000002",
+            "requesterId": "00000000-0000-4000-8000-000000000001",
+            "requestVersion": 1,
+            "status": "PENDING",
+            "type": "EXPENSE",
+            "category": "Travel",
+            "reason": "Customer workshop travel",
+            "amount": "100.00",
+            "submittedAt": (now - timedelta(minutes=1)).isoformat(),
+            "validUntil": (now + timedelta(seconds=20)).isoformat(),
+        },
+        "history": {
+            "lookbackDays": 365,
+            "sampleCount": 3,
+            "comparableAmountCount": 3,
+            "sameAmountCount": 1,
+            "exactReasonMatchCount": 1,
+            "sampleTruncated": False,
+            "medianAmount": "75.00",
+            "maximumAmount": "100.00",
+            "windowStart": (now - timedelta(days=365)).isoformat(),
+            "windowEnd": (now - timedelta(minutes=1)).isoformat(),
+        },
     }
 
 
@@ -748,6 +810,109 @@ def test_policy_context_rejects_expiry_and_unavailable_access(
         try:
             with pytest.raises(RequestContextNotFoundError):
                 await resolver.resolve_policy_context(
+                    request_id=UUID("00000000-0000-4000-8000-000000000002"),
+                    cookie_header=f"__Host-aegiscore={_SESSION_TOKEN}",
+                    origin=_WEB_ORIGIN,
+                    csrf_token=_CSRF_TOKEN,
+                )
+        finally:
+            await resolver.aclose()
+
+    import asyncio
+
+    asyncio.run(run())
+
+
+def test_risk_context_uses_fixed_path_and_minimized_authorized_contract(
+    _test_certificates: _TestCertificates, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def run() -> None:
+        seen: list[httpx.Request] = []
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(
+                200,
+                json=_risk_context_payload(),
+                headers={"Cache-Control": "no-store"},
+            )
+
+        resolver = ExpressSessionResolver(
+            _config(_test_certificates.directory, _test_certificates.ca),
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            result = await resolver.resolve_risk_context(
+                request_id=UUID("00000000-0000-4000-8000-000000000002"),
+                cookie_header=f"__Host-aegiscore={_SESSION_TOKEN}",
+                origin=_WEB_ORIGIN,
+                csrf_token=_CSRF_TOKEN,
+            )
+        finally:
+            await resolver.aclose()
+
+        assert result.history.sample_count == 3
+        assert result.history.same_amount_count == 1
+        assert len(seen) == 1
+        sent = seen[0]
+        assert sent.url.path == "/internal/v1/requests/risk-context"
+        assert sent.headers["cookie"] == f"__Host-aegiscore={_SESSION_TOKEN}"
+        assert sent.headers["origin"] == _WEB_ORIGIN
+        assert sent.headers["x-csrf-token"] == _CSRF_TOKEN
+        assert json.loads(sent.content) == {
+            "requestId": "00000000-0000-4000-8000-000000000002"
+        }
+        assert "authorization" not in sent.headers
+        assert "x-aegis-user-id" not in sent.headers
+        assert _SESSION_TOKEN not in caplog.text
+        assert _CSRF_TOKEN not in caplog.text
+
+    import asyncio
+
+    asyncio.run(run())
+
+
+def test_risk_context_rejects_expired_or_unauthorized_responses(
+    _test_certificates: _TestCertificates,
+) -> None:
+    async def run() -> None:
+        expired_payload = _risk_context_payload()
+        expired_payload["request"]["validUntil"] = (
+            datetime.now(UTC) - timedelta(seconds=1)
+        ).isoformat()
+
+        async def expired_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json=expired_payload,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        resolver = ExpressSessionResolver(
+            _config(_test_certificates.directory, _test_certificates.ca),
+            transport=httpx.MockTransport(expired_handler),
+        )
+        try:
+            with pytest.raises(ResolverProtocolError):
+                await resolver.resolve_risk_context(
+                    request_id=UUID("00000000-0000-4000-8000-000000000002"),
+                    cookie_header=f"__Host-aegiscore={_SESSION_TOKEN}",
+                    origin=_WEB_ORIGIN,
+                    csrf_token=_CSRF_TOKEN,
+                )
+        finally:
+            await resolver.aclose()
+
+        async def denied_handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(404)
+
+        resolver = ExpressSessionResolver(
+            _config(_test_certificates.directory, _test_certificates.ca),
+            transport=httpx.MockTransport(denied_handler),
+        )
+        try:
+            with pytest.raises(RequestContextNotFoundError):
+                await resolver.resolve_risk_context(
                     request_id=UUID("00000000-0000-4000-8000-000000000002"),
                     cookie_header=f"__Host-aegiscore={_SESSION_TOKEN}",
                     origin=_WEB_ORIGIN,

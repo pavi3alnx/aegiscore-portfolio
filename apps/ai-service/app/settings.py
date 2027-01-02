@@ -32,6 +32,10 @@ class Settings(BaseSettings):
     max_extraction_attempts: int = Field(default=2, ge=1, le=3)
     policy_admin_enabled: bool = False
     policy_explanations_enabled: bool = False
+    risk_analysis_enabled: bool = False
+    risk_analysis_user_hourly_limit: int = Field(default=10, ge=1, le=200)
+    risk_analysis_global_hourly_limit: int = Field(default=1000, ge=1, le=100_000)
+    risk_analysis_max_concurrent_per_user: int = Field(default=2, ge=1, le=10)
     policy_upload_max_bytes: int = Field(
         default=20 * 1024 * 1024, ge=1024, le=20 * 1024 * 1024
     )

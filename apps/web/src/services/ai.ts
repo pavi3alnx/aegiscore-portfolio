@@ -126,6 +126,48 @@ export interface PolicyExplanation {
   findings: { text: string; citation: PolicyExplanationCitation }[];
 }
 
+export type RiskLevel = "LOW" | "MEDIUM" | "HIGH";
+export type RiskEvidenceKind =
+  "REQUEST_FIELD" | "HISTORY_AGGREGATE" | "POLICY_CHUNK" | "POLICY_CONFLICT";
+
+export interface RiskEvidence {
+  kind: RiskEvidenceKind;
+  reference: string;
+  observedAt: string;
+  value: string | null;
+  policyDocumentId: string | null;
+  policyVersionId: string | null;
+  policyVersion: number | null;
+  sourceSha256: string | null;
+  chunkId: string | null;
+  chunkSha256: string | null;
+  section: string | null;
+  pageStart: number | null;
+  pageEnd: number | null;
+}
+
+export interface RiskFinding {
+  code: string;
+  ruleVersion: string;
+  level: RiskLevel;
+  reason: string;
+  evidence: RiskEvidence[];
+  executionId: string;
+  observedAt: string;
+}
+
+export interface RiskAnalysis {
+  executionId: string;
+  requestId: string;
+  requestVersion: number;
+  rulesetVersion: string;
+  riskLevel: RiskLevel;
+  score: number;
+  advisory: true;
+  evidenceStatus: "complete" | "partial" | "insufficient";
+  findings: RiskFinding[];
+}
+
 function aiApi<T>(path: string, options: Parameters<typeof api<T>>[1] = {}) {
   return api<T>(path, { ...options, baseUrl: "/ai/v1" });
 }
@@ -204,5 +246,11 @@ export const cancelConversation = (
 export const getPolicyExplanation = (requestId: string) =>
   aiApi<PolicyExplanation>(
     `/requests/${encodeURIComponent(requestId)}/policy-explanation`,
+    { method: "POST" },
+  );
+
+export const getRiskAnalysis = (requestId: string) =>
+  aiApi<RiskAnalysis>(
+    `/requests/${encodeURIComponent(requestId)}/risk-analysis`,
     { method: "POST" },
   );
