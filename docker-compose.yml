@@ -53,7 +53,12 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
-    command: ["sh", "-c", "if [ ! -f /run/aegiscore/demo-credentials.txt ]; then npm run db:demo-credentials; fi && npm run db:seed"]
+    command:
+      [
+        "sh",
+        "-c",
+        "if [ ! -f /run/aegiscore/demo-credentials.txt ]; then npm run db:demo-credentials; fi && npm run db:seed",
+      ]
     restart: "no"
 
   api:
@@ -97,7 +102,13 @@ services:
       migrate:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
       interval: 10s
       timeout: 4s
       retries: 12
@@ -110,11 +121,42 @@ services:
       AI_MIGRATION_DATABASE_URL_FILE: /run/secrets/aegiscore_ai_migration_database_url
       AI_MIGRATION_EXPECTED_DATABASE: ${AI_MIGRATION_EXPECTED_DATABASE:-${POSTGRES_DB:-aegiscore_app}}
       AI_RUNTIME_DATABASE_ROLE: ${AI_RUNTIME_DATABASE_ROLE:-aegiscore_ai_runtime}
+    # Default startup is limited to the Phase 2 baseline. A DBA must install
+    # and verify pgvector before the opt-in policy migration service can run.
+    command: ["alembic", "upgrade", "20261227_0002"]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      ai-database: {}
+    secrets:
+      - aegiscore_ai_migration_database_url
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    pids_limit: 128
+
+  ai-policy-migrate:
+    profiles: ["policy-migrations"]
+    build:
+      context: apps/ai-service
+    environment:
+      AI_MIGRATION_DATABASE_URL_FILE: /run/secrets/aegiscore_ai_migration_database_url
+      AI_MIGRATION_EXPECTED_DATABASE: ${AI_MIGRATION_EXPECTED_DATABASE:-${POSTGRES_DB:-aegiscore_app}}
+      AI_RUNTIME_DATABASE_ROLE: ${AI_RUNTIME_DATABASE_ROLE:-aegiscore_ai_runtime}
     command: ["alembic", "upgrade", "head"]
     restart: "no"
     depends_on:
       db:
         condition: service_healthy
+      ai-migrate:
+        condition: service_completed_successfully
     networks:
       ai-database: {}
     secrets:

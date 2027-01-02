@@ -403,13 +403,17 @@ owns DDL objects; runtime does not own policy, embedding, or audit tables.
    or delete the existing volume during planning or tests.
 2. **Install image, not extension:** pin and deploy the PG17 pgvector image only
    after image and platform review. For local Compose, start only `db` first
-   (`docker compose up -d db`); do not start the full stack because `ai-migrate`
-   automatically runs `alembic upgrade head` after database health.
+   (`docker compose up -d db`) while the separate local-volume and restore gate
+   remains outstanding. The default `ai-migrate` service is limited to the
+   pgvector-free Phase 2 baseline; vector-dependent migration is a separate
+   opt-in Compose profile.
 3. **Provision and run the Phase 2 baseline:** add the runtime/migration roles
    and DSN files using the approved secret process; ensure `ai` exists and is
-   owned by the migration role. Run only the Phase 2 baseline explicitly with
-   `docker compose run --rm ai-migrate alembic upgrade 20261227_0002`. This
-   baseline needs the pre-provisioned schema but does not require pgvector.
+   owned by the migration role. Run the default baseline service with
+   `docker compose run --rm ai-migrate`. It applies only
+   `alembic upgrade 20261227_0002`; this baseline needs the pre-provisioned
+   schema but does not require pgvector. Starting the ordinary Compose stack
+   can repeat this baseline safely and cannot invoke the vector revision.
 4. **DBA extension bootstrap:** a DBA verifies the database identity and
    installs `vector` into `ai` at the approved version. Verify
    `pg_extension.extversion` and `pg_namespace.nspname` rather than trusting
@@ -423,9 +427,11 @@ owns DDL objects; runtime does not own policy, embedding, or audit tables.
    installed extension's schema and exact version before creating any
    vector-dependent objects. It fails closed if the DBA bootstrap is missing
    or incorrect; it does not install, upgrade, or remove the extension. Run
-   `docker compose run --rm ai-migrate` to upgrade to head. Only then start the
-   rest of Compose; its repeated `upgrade head` is safe and idempotent. Keep
-   FastAPI gated by successful migration and recover forward on failure.
+   `docker compose --profile policy-migrations run --rm ai-policy-migrate` to
+   upgrade to head. The `ai-policy-migrate` service is not in the default
+   service set and is not an `ai-service` dependency. Policy routes remain
+   disabled until the administrator has completed and verified this step.
+   Keep FastAPI's Phase 2 baseline dependency and recover forward on failure.
 6. **CI baseline/bootstrap/head:** use a disposable PostgreSQL 17 service and
    exact `aegiscore_ai_test`. The first SQL on every test, migrator, and DBA
    test connection is `SELECT current_database()` and it must equal
@@ -434,8 +440,10 @@ owns DDL objects; runtime does not own policy, embedding, or audit tables.
    `alembic upgrade 20261227_0002`; guarded DBA/bootstrap installs and verifies
    pgvector in `ai` and applies the function ACL; Phase 3 `alembic upgrade head`;
    repeat `upgrade head` and verify schema, extension, migration, and runtime
-   privileges. The Phase 2 baseline must not check pgvector. Keep the API job's
-   existing `aegiscore_test` service and guard separate and unchanged.
+   privileges. The Phase 2 baseline must not check pgvector. CI runs Compose
+   configuration/topology checks and builds the application images without
+   starting the Compose services. Keep the API job's existing `aegiscore_test`
+   service and guard separate and unchanged.
 
 Before any Alpine-to-Bookworm volume rollout, compare recorded database and
 collation versions on the disposable restored copy, inspect dependent indexes,

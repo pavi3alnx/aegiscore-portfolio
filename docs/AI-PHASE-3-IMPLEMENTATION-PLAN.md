@@ -130,18 +130,21 @@ restored copy,
 including database/collation version inventory, dependent-index inspection,
 index rebuild if needed, backup/restore, and business regression checks.
 
-The `ai-migrate` Compose service automatically runs `alembic upgrade head` when
-the DB is healthy. Therefore the safe local order is: start only `db`; verify
-backup and database identity; provision the two roles, schema owner, and ignored
-DSN files; run the Phase 2 baseline explicitly with
-`docker compose run --rm ai-migrate alembic upgrade 20261227_0002`; have a DBA
-install/verify `vector` in `ai`; then run `docker compose run --rm ai-migrate`
-for `upgrade head`. Only then start the rest of the stack. The Phase 2 baseline
-does not check for pgvector. The Phase 3 revision that first requires vector
-objects performs the extension location/version check before creating those
-objects. Alembic is non-superuser, owns only the pre-provisioned `ai` schema,
-and never installs, upgrades, or drops pgvector. The DBA bootstrap credential
-is never mounted into `ai-migrate` or FastAPI.
+The default `ai-migrate` Compose service runs only
+`alembic upgrade 20261227_0002` when the DB is healthy. The vector migration is
+available through the separate `policy-migrations` profile as
+`ai-policy-migrate`; it is not an AI runtime dependency. The safe local order is:
+start only `db` for an approved disposable rehearsal; verify backup and database
+identity; provision the two roles, schema owner, and ignored DSN files; run
+`docker compose run --rm ai-migrate`; have a DBA install/verify `vector` in
+`ai`; then run
+`docker compose --profile policy-migrations run --rm ai-policy-migrate` for
+`upgrade head`. Policy routes remain disabled until that succeeds. The Phase 2
+baseline does not check for pgvector. The Phase 3 revision that first requires
+vector objects performs the extension location/version check before creating
+those objects. Alembic is non-superuser, owns only the pre-provisioned `ai`
+schema, and never installs, upgrades, or drops pgvector. The DBA bootstrap
+credential is never mounted into either migration service or FastAPI.
 
 CI uses a disposable PostgreSQL 17 service and database exactly named
 `aegiscore_ai_test`. After the first SQL identity guard accepts that name, the
@@ -657,13 +660,17 @@ must be complete before the corresponding runtime rollout.
 **Implementation details:** CI uses PostgreSQL 17 pgvector image pinned by full
 OCI digest and explicit `linux/amd64` runner platform, `aegiscore_ai_test`, the
 first-operation guard, and separate extension-bootstrap/migrator/runtime role
-checks. Run baseline `20261227_0002`, guarded CI DBA bootstrap, migration to
-head, and repeat head as separate steps. Keep the existing API DB CI service and
-test guard unchanged. Parser container has no network or secrets. FastAPI
-remains private; Nginx remains the only public web entry. For local rollout,
-start only `db` before DBA bootstrap, verify snapshot/restore and collation/
-index state on a disposable copy, then run `ai-migrate`. Keep the existing
-volume ID and data intact.
+checks. The guarded migration integration test executes baseline
+`20261227_0002`, DBA bootstrap, migration to head, repeat head, and prior-revision
+re-upgrade in order. CI also validates the resolved default and opt-in Compose
+profiles/topology and builds the API, AI, parser-worker, and web images. Keep
+the existing API DB CI service and test guard unchanged. Parser container has
+no network or secrets. FastAPI remains private; Nginx remains the only public
+web entry. Default `ai-migrate` is restricted to the Phase 2 baseline; the
+vector migration is a separate opt-in service after DBA bootstrap. For local
+rollout, start only `db` before DBA bootstrap, verify snapshot/restore and
+collation/index state on a disposable copy, then run the profile-gated
+`ai-policy-migrate`. Keep the existing volume ID and data intact.
 
 **Security requirements:** No CI production credential/provider key. Verify
 secret mounts, extension/bootstrap identity, network membership, port
@@ -671,15 +678,30 @@ publication, log redaction and no direct FastAPI host access. Never use
 `docker compose down -v` or destructive migration on the development database.
 
 **Acceptance criteria:** Full branch CI passes with separate AI/API/Web results.
-Compose config and parser image build succeed. Fresh baseline/bootstrap/head,
-repeat/prior-version/restore migration tests pass. Existing database volume is
-not reset, removed, or replaced before an approved, rehearsed rollout. API/web
+Compose config/topology checks and all application image builds succeed. Fresh
+baseline/bootstrap/head, repeat/prior-version migration tests pass against the
+disposable test database. A full local Compose runtime and an existing-volume
+backup/restore/collation rehearsal remain blocked until the ignored DSN files,
+DBA provisioning, and an approved disposable copy are available. No existing
+database volume is reset, removed, replaced, or used as a test database. API/web
 and all prior workflows pass; policy AI remains synthetic-only and no external
 provider traffic occurs.
 
 **Required tests:** CI AI/API/web jobs; pgvector extension and migration suite;
 parser isolation/network denial; Docker topology/health; audit and security
 tests; dependency/audit and redacted secret scan; `git diff --check`.
+
+**Task 10 local verification:** Default and `policy-migrations` Compose
+configuration validation passed. `scripts/verify-compose-topology.py` passed,
+including profile separation, baseline/head commands, secret-role separation,
+private port/network boundaries, parser restrictions, and API/AI/web health
+dependencies. Ruff, Ruff format, and strict mypy passed for that script. Compose
+built the API, AI runtime, policy migrator, parser worker, and web images under
+a unique project name; no containers were started. The full local Compose
+runtime remains unverified because the ignored AI runtime and migration DSN
+files are absent. Existing-volume backup/restore and collation/index rehearsal
+were not run because no approved disposable copy is available. Full GitHub CI
+has not run yet; the feature-branch workflow only starts on main pushes or PRs.
 
 **Suggested commit:** `ci(ai): verify policy retrieval and database safety`
 

@@ -141,11 +141,18 @@ jobs:
         working-directory: apps/ai-service
       - run: uv run mypy
         working-directory: apps/ai-service
+      - run: uv run mypy ../../scripts/verify-compose-topology.py
+        working-directory: apps/ai-service
+      - run: uv run ruff check ../../scripts/verify-compose-topology.py
+        working-directory: apps/ai-service
+      - run: uv run ruff format --check ../../scripts/verify-compose-topology.py
+        working-directory: apps/ai-service
       - run: uv run pytest tests/unit
         working-directory: apps/ai-service
       - run: uv run pytest tests/evaluation
         working-directory: apps/ai-service
-      - run: uv run pytest -m integration tests/integration
+      - name: Verify guarded baseline, pgvector bootstrap, migration and re-upgrade
+        run: uv run pytest -m integration tests/integration
         working-directory: apps/ai-service
       - run: uv sync --locked --all-groups
         working-directory: apps/ai-service/parser-worker
@@ -159,14 +166,15 @@ jobs:
         working-directory: apps/ai-service/parser-worker
       - run: uv audit
         working-directory: apps/ai-service/parser-worker
-      - name: Build AI service image
-        run: docker build --tag aegiscore-ai-service:ci apps/ai-service
-      - name: Build isolated parser worker image
+      - name: Validate Compose migration ordering and network topology
+        run: |
+          docker compose --env-file .env.docker.example config --quiet
+          docker compose --env-file .env.docker.example --profile policy-migrations config --quiet
+          python scripts/verify-compose-topology.py
+      - name: Build Compose application images
         run: >-
-          docker build
-          --file apps/ai-service/parser-worker/Dockerfile
-          --tag aegiscore-policy-parser-worker:ci
-          apps/ai-service
+          docker compose --env-file .env.docker.example build api ai-service
+          ai-policy-migrate ai-parser-worker web
       - name: Audit locked Python dependencies
         run: uv audit
         working-directory: apps/ai-service

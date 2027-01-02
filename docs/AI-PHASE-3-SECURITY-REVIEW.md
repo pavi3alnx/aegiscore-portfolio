@@ -96,7 +96,7 @@ access. Do not trust browser request fields or `requesterId`.
 | High     | Approver forges request fields/ID and receives data or an explanation for a request they cannot access | Fixed private Express context resolver using the original cookie, Origin and CSRF plus service credential/TLS. Express uses the request-history predicate; tests cover unauthorized IDs, roles and forged fields.                                                                                                         |
 | High     | An unsupported explanation or citation causes an approval to rely on fabricated policy                 | Task 8 returns exact retrieved snippets with document/version/hash/section/page citations, validates citations, and reports insufficient/conflicting evidence. Human approval remains in Express; no recommendation or decision action is returned. Zero tolerance for ungrounded accepted evidence.                      |
 | High     | pgvector extension installation gives Alembic or runtime superuser                                     | Pin/test the image; privileged DBA bootstrap only; the Phase 3 vector-dependent revision verifies extension schema/version and never creates, upgrades or drops it; runtime has no extension ownership or public business access. Negative privilege tests are release gates.                                             |
-| High     | Compose's automatic `ai-migrate upgrade head` races DBA extension bootstrap                            | Run the Phase 2 baseline explicitly before extension installation, then DBA bootstrap, then Phase 3 migration to head; full Compose startup is last. CI uses the same baseline/bootstrap/head order. Test the failure gate without granting Alembic superuser.                                                            |
+| High     | A vector migration is run before DBA extension bootstrap                                               | Default Compose migration stops at Phase 2 revision `20261227_0002`. Revision-to-head is a separate opt-in `policy-migrations` profile with the non-superuser migrator. Test the preflight failure and exact extension checks without granting Alembic extension ownership.                                               |
 | High     | Admin publishes a version before reviewable chunks and source maps exist                               | Task 5 chunking completes before Task 6 final review/publication. Reject publication unless exact source digest, chunk hashes, and mappings are present.                                                                                                                                                                  |
 | Medium   | Stale or mismatched embeddings are used after a policy edit/reprocess                                  | Immutable policy versions/chunks; embed source hash, profile/model version, dimensions and metric; query only matching version/profile/hash. New text or embedding profile creates new rows and processing identity. Test stale-hash/profile rejection.                                                                   |
 | Medium   | Effective-date overlap or version race returns the wrong rule                                          | Lock logical document during publication; validate non-overlapping intervals; filter `effective_from <= as_of < effective_until` before scoring; version-specific citation. Test concurrent publish, scheduled effective dates, withdrawal and old-version citation.                                                      |
@@ -181,18 +181,20 @@ pgvector. The Phase 2 baseline checks only database identity and the existing
 `ai` schema; the extension schema/version preflight exists only in the Phase 3
 revision that first needs vector objects.
 
-Phase 2 Compose has an `ai-migrate` one-shot service that automatically runs
-`alembic upgrade head` after DB health. Therefore a full Compose startup cannot
-be the first action before extension bootstrap. Safe order is: start only `db`,
-provision runtime/migration roles, `ai` schema ownership, and ignored DSN files;
-run `docker compose run --rm ai-migrate alembic upgrade 20261227_0002` to apply
-the Phase 2 baseline, which has no pgvector check; DBA installs/verifies the
-extension and ACL; run `docker compose run --rm ai-migrate` so the Phase 3
-vector-dependent revision checks extension schema/version and then migration
-to head proceeds; only then start the rest. Alembic never installs, upgrades,
-or drops the extension. FastAPI remains gated on successful migration. Failure
-recovery is forward-only unless a verified compatible image/backup restore is
-used; do not drop the extension or policy data as rollback.
+Compose's default `ai-migrate` one-shot service now runs only
+`alembic upgrade 20261227_0002` after DB health. The separate
+`ai-policy-migrate` service is available only through the
+`policy-migrations` profile and is not a dependency of the AI runtime. Safe
+order is: on an approved disposable target, provision runtime/migration roles,
+the `ai` schema and ignored DSN files; run `docker compose run --rm ai-migrate`
+for the pgvector-free Phase 2 baseline; have the DBA install and verify the
+extension and exact ACL; run
+`docker compose --profile policy-migrations run --rm ai-policy-migrate`; then
+enable policy routes and start/recreate the AI services. Default Compose startup
+can repeat only the Phase 2 baseline and cannot start the vector revision.
+Alembic never installs, upgrades, or drops the extension. Failure recovery is
+forward-only unless a verified compatible image/backup restore is used; do not
+drop the extension or policy data as rollback.
 
 CI uses an isolated pgvector-enabled PG17 database exactly named
 `aegiscore_ai_test`. After first-operation identity guards, create non-superuser
@@ -202,9 +204,10 @@ verify pgvector in `ai`, revoke default `PUBLIC` execution from its functions,
 and grant runtime execution only on the exact vector constructor and cosine
 distance functions; only the Phase 3 revision checks the extension and CI then
 runs `alembic upgrade head` as migrator, followed by a
-repeat. Keep the API `aegiscore_test` database and its guard separate. Test
-fresh, repeat, prior-revision, restore, extension-location/version and
-unchanged-public-object paths only on disposable DBs.
+repeat. Keep the API `aegiscore_test` database and its guard separate. CI is
+configured to verify fresh, repeat, prior-revision, extension-location/version,
+and unchanged-public-object paths. Backup/restore and collation/index rehearsal
+of an existing-volume copy remain deployment gates and have not been run.
 
 The Phase 3 migration identity has `CONNECT`, `USAGE, CREATE` only on its owned
 `ai` schema; it has no database-wide `CREATE`, superuser/role administration,
@@ -338,6 +341,23 @@ can proceed only after their interface/security gates. Production policy ingesti
 explanations, live embeddings, and semantic-quality claims remain blocked until
 the corresponding approvals and release gates are recorded and verified. No
 review text authorizes access to real policy data or automatic decisions.
+
+Task 10 adds CI checks for resolved Compose migration order, service topology,
+and builds for the API, AI runtime, parser worker, and web images. No local
+Compose service was started: the ignored AI runtime/migration DSN files are
+absent, and the existing persistent PostgreSQL volume was deliberately left
+untouched. Backup/restore and collation/index rehearsal against a disposable
+copy of that volume remain deployment gates; CI's fresh synthetic database is
+not evidence that the existing volume is compatible.
+
+**Task 10 verification status:** both default and opt-in-profile Compose config
+checks passed, as did the topology script and its Ruff, format, and strict-mypy
+checks. All five application image targets built under a unique temporary
+Compose project name; this created images only and did not start or alter
+containers or volumes. The workflow's full GitHub Actions result is pending a
+PR run. No local database runtime, backup/restore rehearsal, or existing-volume
+collation/index check was performed; the required ignored DSN files and
+approved disposable volume copy are unavailable.
 
 Task 9 adds a versioned, synthetic-only development corpus and a disjoint
 locked corpus. Its six-case PostgreSQL retrieval result is recorded in the
