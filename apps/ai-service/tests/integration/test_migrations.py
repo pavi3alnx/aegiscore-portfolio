@@ -38,10 +38,26 @@ from app.policies.ingestion_repository import PolicyIngestionRepository
 from app.policies.parser import ParsedUnit
 from app.policies.repository import ChunkRunContext, PolicyChunkRepository
 from app.policies.retrieval import (
+    EvidenceCitation,
     PolicyRetrievalRepository,
+    RetrievalResult,
     RetrievalScope,
     RetrievalStatus,
 )
+from app.risk.models import (
+    HistoricalAggregate,
+    ResolvedRiskContext,
+    RiskEvidence,
+    RiskEvidenceKind,
+    RiskFinding,
+    RiskLevel,
+    RiskRequestContext,
+)
+from app.risk.repository import (
+    RiskAnalysisRepository,
+    RiskExecutionInProgress,
+)
+from app.risk.scoring import build_risk_response
 from app.settings import Settings
 
 pytestmark = pytest.mark.integration
@@ -127,7 +143,7 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     command.upgrade(config, "head")
     runtime_privilege_granter()
     _assert_ai_schema_and_revision(
-        isolated_ai_test_database, public_tables_before, "20270102_0008"
+        isolated_ai_test_database, public_tables_before, "20270102_0009"
     )
     _assert_runtime_role_is_restricted(
         isolated_ai_test_roles, include_policy_tables=True
@@ -138,7 +154,7 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     # A second upgrade at head must be a safe no-op before downgrade coverage.
     command.upgrade(config, "head")
     _assert_ai_schema_and_revision(
-        isolated_ai_test_database, public_tables_before, "20270102_0008"
+        isolated_ai_test_database, public_tables_before, "20270102_0009"
     )
 
     # Exercise the prior-revision-to-head upgrade on the same disposable database.
@@ -153,7 +169,7 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     command.upgrade(config, "head")
     runtime_privilege_granter()
     _assert_ai_schema_and_revision(
-        isolated_ai_test_database, public_tables_before, "20270102_0008"
+        isolated_ai_test_database, public_tables_before, "20270102_0009"
     )
     _assert_runtime_role_is_restricted(
         isolated_ai_test_roles, include_policy_tables=True
@@ -171,9 +187,10 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     ):
         command.downgrade(config, "20261229_0003")
     _assert_ai_schema_and_revision(
-        isolated_ai_test_database, public_tables_before, "20270102_0008"
+        isolated_ai_test_database, public_tables_before, "20270102_0009"
     )
     _exercise_risk_schema(isolated_ai_test_roles)
+    _exercise_risk_repository(isolated_ai_test_roles)
 
 
 def _exercise_admin_policy_lifecycle(roles: Any) -> None:
@@ -1916,7 +1933,7 @@ def _assert_ai_schema_and_revision(
             "submission_attempt",
             "alembic_version",
         }.issubset(ai_tables)
-    if expected_revision == "20270102_0008":
+    if expected_revision == "20270102_0009":
         assert {"risk_analysis_run", "risk_finding", "risk_evidence"}.issubset(
             ai_tables
         )
@@ -2014,6 +2031,209 @@ def _exercise_risk_schema(roles: Any) -> None:
             (roles.runtime_role,) * 7,
         ).fetchone()
         assert privileges == (True, True, True, False, False, False, False)
+
+        retry_request_id = uuid4()
+        retry_hash = "b" * 64
+        for _attempt in range(2):
+            connection.execute(
+                """
+                INSERT INTO ai.risk_analysis_run (
+                    id, request_id, requester_id, requested_by, request_version,
+                    ruleset_version, input_sha256, status, safe_failure_code,
+                    completed_at
+                ) VALUES (%s, %s, %s, %s, 1, 'risk-rules-v1', %s, 'FAILED',
+                    'temporary_provider_failure', %s)
+                """,
+                (
+                    uuid4(),
+                    retry_request_id,
+                    requester_id,
+                    actor_id,
+                    retry_hash,
+                    observed_at,
+                ),
+            )
+        retry_execution_id = uuid4()
+        connection.execute(
+            """
+            INSERT INTO ai.risk_analysis_run (
+                id, request_id, requester_id, requested_by, request_version,
+                ruleset_version, input_sha256, status
+            ) VALUES (%s, %s, %s, %s, 1, 'risk-rules-v1', %s, 'RUNNING')
+            """,
+            (retry_execution_id, retry_request_id, requester_id, actor_id, retry_hash),
+        )
+        connection.execute(
+            """
+            UPDATE ai.risk_analysis_run SET status = 'SUCCEEDED', risk_level = 'LOW',
+                score = 10, evidence_status = 'partial', completed_at = %s
+            WHERE id = %s
+            """,
+            (observed_at, retry_execution_id),
+        )
+        with pytest.raises(psycopg.errors.UniqueViolation):
+            with connection.transaction():
+                connection.execute(
+                    """
+                    INSERT INTO ai.risk_analysis_run (
+                        id, request_id, requester_id, requested_by, request_version,
+                        ruleset_version, input_sha256, status
+                    ) VALUES (%s, %s, %s, %s, 1, 'risk-rules-v1', %s, 'RUNNING')
+                    """,
+                    (uuid4(), retry_request_id, requester_id, actor_id, retry_hash),
+                )
+
+    with pytest.raises(
+        RuntimeError,
+        match="Refusing to remove retry support while risk execution attempts",
+    ):
+        command.downgrade(_alembic_config(), "20270102_0008")
+    with psycopg.connect(roles.admin_url) as connection:
+        assert_ai_test_database(connection)
+        assert connection.execute(
+            "SELECT version_num FROM ai.alembic_version"
+        ).fetchone() == ("20270102_0009",)
+
+
+def _exercise_risk_repository(roles: Any) -> None:
+    """Verify stable input identity, replay, evidence persistence and retry."""
+
+    now = datetime.now(UTC)
+    request_id = uuid4()
+    requester_id = uuid4()
+    actor_id = uuid4()
+    context = ResolvedRiskContext(
+        request=RiskRequestContext(
+            requestId=request_id,
+            requesterId=requester_id,
+            requestVersion=2,
+            status="PENDING",
+            type="EXPENSE",
+            category="Travel",
+            reason="Synthetic workshop travel",
+            amount="450.00",
+            submittedAt=now,
+            validUntil=now + timedelta(seconds=20),
+        ),
+        history=HistoricalAggregate(
+            lookbackDays=365,
+            sampleCount=4,
+            comparableAmountCount=4,
+            sameAmountCount=1,
+            exactReasonMatchCount=0,
+            sampleTruncated=False,
+            medianAmount="100.00",
+            maximumAmount="300.00",
+            windowStart=now - timedelta(days=365),
+            windowEnd=now,
+        ),
+    )
+    citation = EvidenceCitation(
+        policy_document_id=uuid4(),
+        document_name="synthetic-travel-policy.txt",
+        policy_version_id=uuid4(),
+        policy_version=1,
+        source_sha256="a" * 64,
+        chunk_id=uuid4(),
+        chunk_sha256="b" * 64,
+        section_path="Travel/Expenses",
+        page_start=1,
+        page_end=1,
+        source_start=0,
+        source_end=70,
+        authoritative=True,
+        text=(
+            "AegisCore-Risk-Rule/1; type=EXPENSE; amount-max=125.00; "
+            "amount-unit=request-payload-unit"
+        ),
+    )
+    policy = RetrievalResult(RetrievalStatus.SUPPORTED, (citation,))
+    policy_evidence = RiskEvidence(
+        kind=RiskEvidenceKind.POLICY_CHUNK,
+        reference=f"policy-chunk:{citation.chunk_id}",
+        observedAt=now,
+        value=citation.text,
+        policyDocumentId=citation.policy_document_id,
+        policyVersionId=citation.policy_version_id,
+        policyVersion=citation.policy_version,
+        sourceSha256=citation.source_sha256,
+        chunkId=citation.chunk_id,
+        chunkSha256=citation.chunk_sha256,
+        section=citation.section_path,
+        pageStart=citation.page_start,
+        pageEnd=citation.page_end,
+    )
+    with psycopg.connect(roles.runtime_url) as connection:
+        assert_ai_test_database(connection)
+        repository = RiskAnalysisRepository(connection)
+        claim = repository.begin_or_replay(context, policy, requested_by=actor_id)
+        assert claim.replay is None
+        with pytest.raises(RiskExecutionInProgress):
+            repository.begin_or_replay(context, policy, requested_by=actor_id)
+        finding = RiskFinding(
+            code="policy.amount.explicit_limit_exceeded",
+            ruleVersion="risk-rules-v1",
+            level=RiskLevel.MEDIUM,
+            reason="The synthetic request exceeds one exact policy citation.",
+            evidence=(policy_evidence,),
+            executionId=claim.execution_id,
+            observedAt=now,
+        )
+        response = build_risk_response(
+            execution_id=claim.execution_id,
+            request_id=request_id,
+            request_version=2,
+            findings=(finding,),
+            evidence_status="complete",
+        )
+        completed = repository.complete(response, now=now)
+        assert completed == response
+        refreshed_context = ResolvedRiskContext(
+            request=context.request.model_copy(
+                update={"valid_until": now + timedelta(seconds=25)}
+            ),
+            history=context.history,
+        )
+        replay = repository.begin_or_replay(
+            refreshed_context, policy, requested_by=uuid4()
+        )
+        assert replay.execution_id == claim.execution_id
+        assert replay.input_sha256 == claim.input_sha256
+        assert replay.replay == response
+
+        changed_context = ResolvedRiskContext(
+            request=context.request.model_copy(update={"amount": "451.00"}),
+            history=context.history,
+        )
+        failed_claim = repository.begin_or_replay(
+            changed_context, policy, requested_by=actor_id
+        )
+        assert failed_claim.replay is None
+        with pytest.raises(ValueError, match="failure code"):
+            repository.fail(failed_claim.execution_id, "raw provider message")
+        assert repository.fail(failed_claim.execution_id, "provider.timeout")
+        retry_claim = repository.begin_or_replay(
+            changed_context, policy, requested_by=actor_id
+        )
+        assert retry_claim.replay is None
+        assert retry_claim.execution_id != failed_claim.execution_id
+        persisted = repository.complete(
+            build_risk_response(
+                execution_id=retry_claim.execution_id,
+                request_id=request_id,
+                request_version=2,
+                findings=(),
+                evidence_status="partial",
+            ),
+            now=now,
+        )
+        assert persisted.execution_id == retry_claim.execution_id
+        assert (
+            repository.begin_or_replay(
+                changed_context, policy, requested_by=actor_id
+            ).replay
+            == persisted
+        )
 
 
 def _assert_runtime_role_is_restricted(
