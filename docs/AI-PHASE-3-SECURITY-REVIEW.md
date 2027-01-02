@@ -25,7 +25,9 @@ checks; Task 4 is committed and pushed. Task 5 chunking/persistence and Task 6
 Admin lifecycle routes are committed and passed targeted checks. Task 7's
 provider-free embedding and filtered retrieval mechanics passed the complete AI
 unit/evaluation/integration suite. Task 8 passed focused request-context,
-citation, UI and disposable PostgreSQL 17 checks. Remaining
+citation, UI and disposable PostgreSQL 17 checks. Task 9's synthetic
+evaluation and security regression suite passed as recorded in
+[`AI-PHASE-3-EVALUATION-REPORT.md`](AI-PHASE-3-EVALUATION-REPORT.md). Remaining
 Phase 3 tasks may proceed only under the recorded owner product baseline; the
 system is NOT READY for production policy data or live
 provider use.** The baseline is in
@@ -336,3 +338,11 @@ can proceed only after their interface/security gates. Production policy ingesti
 explanations, live embeddings, and semantic-quality claims remain blocked until
 the corresponding approvals and release gates are recorded and verified. No
 review text authorizes access to real policy data or automatic decisions.
+
+Task 9 adds a versioned, synthetic-only development corpus and a disjoint
+locked corpus. Its six-case PostgreSQL retrieval result is recorded in the
+evaluation report and demonstrates only deterministic filtering, expected
+version selection, exact citations and no-evidence behavior for those fixtures.
+Dataset governance, numeric production release thresholds, real-policy quality,
+and production latency remain unapproved and unverified. No Task 9 result
+changes the production-data or provider disposition above.

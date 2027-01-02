@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import math
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Barrier
-from time import sleep
+from time import perf_counter, sleep
 from types import SimpleNamespace
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -162,6 +164,7 @@ def test_fresh_and_repeat_upgrade_stays_in_ai_schema(
     _exercise_admin_policy_lifecycle(isolated_ai_test_roles)
     _exercise_exhausted_expired_run_recovery(isolated_ai_test_roles)
     _exercise_embedding_and_retrieval(isolated_ai_test_roles)
+    _exercise_locked_policy_evaluation(isolated_ai_test_roles)
     with pytest.raises(
         RuntimeError,
         match="Refusing to remove persisted policy explanation evidence",
@@ -701,6 +704,133 @@ def _exercise_embedding_and_retrieval(roles: Any) -> None:
             item.policy_version_id != published[0][0]
             for item in after_withdrawal.citations
         )
+
+
+def _exercise_locked_policy_evaluation(roles: Any) -> None:
+    """Run the locked synthetic retrieval corpus through the SQL repository."""
+
+    fixture_path = (
+        Path(__file__).parents[1] / "fixtures" / "policy-v1" / "locked-evaluation.json"
+    )
+    dataset = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert dataset["dataset_version"] == "phase3-policy-retrieval-v1"
+    assert dataset["split"] == "locked-evaluation"
+    actor_id = uuid4()
+    documents: dict[str, dict[str, Any]] = {}
+    versions: dict[str, tuple[UUID, UUID, str]] = {}
+
+    with psycopg.connect(roles.admin_url) as connection:
+        assert_ai_test_database(connection)
+        for document in dataset["documents"]:
+            document_key = document["document_key"]
+            if document_key not in documents:
+                document_id = uuid4()
+                connection.execute(
+                    "INSERT INTO ai.policy_document (id, created_by) VALUES (%s, %s)",
+                    (document_id, actor_id),
+                )
+                documents[document_key] = {"id": document_id, "previous": None}
+            current = documents[document_key]
+            version_id, chunk_id = _create_reviewable_policy_version(
+                connection,
+                current["id"],
+                current["previous"],
+                document["version"],
+                actor_id,
+                document["text"],
+                category=document["category"],
+                audience=document["audience"],
+                display_filename=document["filename"],
+            )
+            starts_at = datetime.fromisoformat(
+                document["effective_from"].replace("Z", "+00:00")
+            )
+            ends_at = (
+                None
+                if document["effective_until"] is None
+                else datetime.fromisoformat(
+                    document["effective_until"].replace("Z", "+00:00")
+                )
+            )
+            connection.execute(
+                "UPDATE ai.policy_document_version SET status = 'PUBLISHED', "
+                "effective_from = %s, effective_until = %s, reviewed_by = %s, "
+                "reviewed_at = clock_timestamp(), published_at = clock_timestamp() "
+                "WHERE id = %s",
+                (starts_at, ends_at, actor_id, version_id),
+            )
+            current["previous"] = version_id
+            versions[document["key"]] = (version_id, chunk_id, document["text"])
+
+    latencies_seconds: list[float] = []
+    expected_retrievals = 0
+    correct_retrievals = 0
+    retrieved_citations = 0
+    supported_cases = 0
+    unauthorized_citations = 0
+    with psycopg.connect(roles.runtime_url) as connection:
+        assert_ai_test_database(connection)
+        embedding_service = PolicyEmbeddingService(connection)
+        for version_id, _, _ in versions.values():
+            embedded = embedding_service.process_version(version_id)
+            assert embedded.status == "SUCCEEDED"
+
+        repository = PolicyRetrievalRepository(connection)
+        for case in dataset["cases"]:
+            expected_keys = set(case["expected_document_keys"])
+            scope = RetrievalScope(
+                category=case["category"],
+                allowed_audiences=tuple(case["audiences"]),
+                as_of=datetime.fromisoformat(case["as_of"].replace("Z", "+00:00")),
+            )
+            started = perf_counter()
+            result = repository.retrieve(case["query"], scope)
+            latencies_seconds.append(perf_counter() - started)
+            assert result.status.value == case["expected_status"], case["id"]
+            actual_keys = {
+                key
+                for key, (version_id, _, _) in versions.items()
+                if any(
+                    citation.policy_version_id == version_id
+                    for citation in result.citations
+                )
+            }
+            assert actual_keys == expected_keys, case["id"]
+            if expected_keys:
+                supported_cases += 1
+                expected_retrievals += len(expected_keys)
+                correct_retrievals += len(actual_keys & expected_keys)
+            retrieved_citations += len(result.citations)
+            if case["expected_status"] == "insufficient_evidence":
+                unauthorized_citations += len(result.citations)
+            for citation in result.citations:
+                matched = next(
+                    content
+                    for version_id, _, content in versions.values()
+                    if version_id == citation.policy_version_id
+                )
+                assert citation.text == matched
+                assert (
+                    citation.chunk_sha256
+                    == hashlib.sha256(citation.text.encode()).hexdigest()
+                )
+                assert citation.authoritative
+
+    precision_at_5 = correct_retrievals / retrieved_citations
+    recall_at_5 = correct_retrievals / expected_retrievals
+    ordered_latencies = sorted(latencies_seconds)
+    latency_p95_ms = (
+        ordered_latencies[math.ceil(0.95 * len(ordered_latencies)) - 1] * 1000
+    )
+    assert precision_at_5 >= 0.98
+    assert recall_at_5 >= 0.95
+    assert unauthorized_citations == 0
+    print(
+        "policy-eval phase3-policy-retrieval-v1/locked-evaluation "
+        f"cases={len(dataset['cases'])} supported={supported_cases} "
+        f"precision@5={precision_at_5:.1%} recall@5={recall_at_5:.1%} "
+        f"unauthorized={unauthorized_citations} latency_p95_ms={latency_p95_ms:.2f}"
+    )
 
 
 def _exercise_exhausted_expired_run_recovery(roles: Any) -> None:

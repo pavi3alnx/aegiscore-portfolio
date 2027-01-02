@@ -39,6 +39,9 @@ integration suite passed (115 tests). Task 8 adds the private request-context
 resolver, fixed synthetic-only extractive evidence route, citation persistence,
 and read-only request-detail UI. Its feature flag defaults off; production
 audience and evidence-retention approvals remain gates.
+Task 9's versioned synthetic dataset and locked SQL-retrieval evaluation are
+implemented and verified; see
+[`AI-PHASE-3-EVALUATION-REPORT.md`](AI-PHASE-3-EVALUATION-REPORT.md).
 
 Implementation order follows the dependency graph below. Task 1 decisions and
 Task 2's disposable database baseline are gates. Once they pass, parser
@@ -622,6 +625,18 @@ mechanical stub coverage from future semantic quality evaluation.
 exactness; unsupported claim and absent evidence; competing policies and
 effective version; cross-scope denial; hostile embedded instructions; upload and
 parser resource limits; idempotency and withdrawal behavior.
+
+**Task 9 verification:** The AI unit, evaluation and PostgreSQL 17 integration
+suite passed 127 tests in the isolated non-root runner. Its locked synthetic
+SQL-retrieval corpus contained six cases: the three supported cases retrieved
+the expected exact policy versions, the three unsupported cases returned no
+citations, precision@5 and recall@5 were both 100%, and the measured local
+retrieval p95 was 14.60 ms. These are mechanics-only results for this small
+synthetic corpus, not evidence of production semantic quality or a production
+latency guarantee. The full API regression sequence passed against a separate
+disposable `aegiscore_test` database. Ruff lint, Ruff format, strict mypy and
+`git diff --check` passed. The evaluation report records command scope and
+remaining release gates.
 
 **Suggested commit:** `test(ai): add synthetic policy retrieval safety gates`
 
